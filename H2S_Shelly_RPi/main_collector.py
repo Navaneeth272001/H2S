@@ -401,6 +401,9 @@ async def main():
             # Fetch all shellys concurrently
             tasks = [fetch_shelly(session, dev_id, dev_info) for dev_id, dev_info in SHELLY_DEVICES.items()]
             results = await asyncio.gather(*tasks)
+            # Refresh timestamp after HTTP polling (which can take up to 15s when plugs retry)
+            # so published MQTT messages carry a fresh timestamp.
+            now = datetime.now(tz)
 
             async with AsyncSessionLocal() as db_session:
                 # Persist and publish simulated renewable production sources (SOLAR & WIND)

@@ -136,6 +136,11 @@ class Federated:
         w, mse = train(samples, w0)
         delta = [round(a - b, 9) for a, b in zip(w, w0)]
         clear = json.dumps({"features": FEATURES, "delta": delta}, separators=(",", ":")).encode("utf-8")
+        try:
+            encrypted = encrypt_for_cloud(gradient_public_key, clear)
+        except Exception:
+            # Placeholder or non-DER gradient_public_key in dev enrollment: skip without raising AGENT_ERROR.
+            return None
         message_id = str(uuid.uuid4())
         first, last = now - dt.timedelta(days=7), now
         body = {
@@ -146,7 +151,7 @@ class Federated:
             "loss": round(mse, 6),
             "data_from": first.isoformat().replace("+00:00", "Z"),
             "data_to": last.isoformat().replace("+00:00", "Z"),
-            "encrypted": encrypt_for_cloud(gradient_public_key, clear),
+            "encrypted": encrypted,
         }
         with self._db.tx() as cur:
             cur.execute(

@@ -21,9 +21,9 @@ from .storage import Database
 
 INTERVAL_S = 5
 MAX_AGE = dt.timedelta(seconds=10)
-#: Passerelle RPi (H2S_Shelly_RPi) : sondage à la minute (POLL_INTERVAL=60s). Une fenêtre de 65s permet au canal
-#: temps réel de rester actif entre deux passages du collecteur minute sans présenter de donnée périmée (> 1 min).
-GATEWAY_MAX_AGE = dt.timedelta(seconds=65)
+#: Passerelle RPi (H2S_Shelly_RPi) : sondage à la minute (POLL_INTERVAL=60s + latence RPC des prises hors-ligne ~15s).
+#: Une fenêtre de 120s garantit que le canal temps réel reste continu entre deux passages du collecteur minute.
+GATEWAY_MAX_AGE = dt.timedelta(seconds=120)
 
 
 class LiveTransport(Protocol):
