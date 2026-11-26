@@ -12,6 +12,12 @@
     "username": "h2s-agent",
     "password_file": "/etc/h2s-agent/mqtt.password"
   },
+  "cloud_mqtt": {
+    "host": "mqtt.dev.h2splug.com",
+    "port": 8883,
+    "tls": true,
+    "password_file": "/etc/h2s-agent/mqtt.secret"
+  },
   "devices": [
     { "device_id": 8, "kind": "h2s_json", "topic": "h2s/devices/8/status", "role": "CONSUMPTION" },
     { "device_id": 9, "kind": "h2s_json", "topic": "h2s/devices/9/status", "role": "CONSUMPTION" },
@@ -31,17 +37,18 @@
     {
       "source_id": 29,
       "type": "solar",
-      "surface_m2": 10.0,
-      "rendement_pv": 0.22
+      "surface_m2": 0.9091,
+      "rendement_pv": 0.22,
+      "puissance_nominale_w": 200.0
     },
     {
       "source_id": 30,
       "type": "wind",
-      "diametre_rotor_m": 3.0,
+      "diametre_rotor_m": 1.2,
       "rendement_eolien": 0.35,
       "vent_demarrage_m_s": 3.0,
       "vent_arret_m_s": 25.0,
-      "puissance_nominale_w": 2000.0
+      "puissance_nominale_w": 200.0
     }
   ],
   "weather_topic": "h2s/site4/weather/status",

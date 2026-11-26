@@ -128,6 +128,7 @@ class ProductionReading:
     energy_wh: float
     energy_total_wh: float
     power_factor: float
+    is_simulated: bool = True
 
     def to_h2s_payload(self) -> dict:
         """Payload published on ``h2s/devices/<id>/status``.
@@ -149,6 +150,7 @@ class ProductionReading:
             "energy_wh": round(self.energy_wh, 3),
             "energy_total_wh": round(self.energy_total_wh, 3),
             "power_factor": round(self.power_factor, 3),
+            "is_simulated": bool(self.is_simulated),
         }
 
     def to_dict(self) -> dict:
@@ -222,7 +224,11 @@ class ProductionSimulator:
     def _source_power(self, source: dict, irradiance_w_m2: float | None,
                       wind_speed_m_s: float | None) -> float:
         if source["type"] == "SOLAR":
-            return solar_power_w(irradiance_w_m2, source["surface_m2"], source["efficiency"])
+            raw = solar_power_w(irradiance_w_m2, source["surface_m2"], source["efficiency"])
+            rated = source.get("rated_power_w")
+            if rated is not None and rated > 0:
+                return min(raw, float(rated))
+            return raw
         raw = wind_power_w(wind_speed_m_s, source["rotor_diameter_m"], source["efficiency"])
         return bound_to_machine(
             raw,

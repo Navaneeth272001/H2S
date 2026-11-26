@@ -154,11 +154,14 @@ def production_totale(
     eolien = 0.0
     for s in sources:
         if s.type == "solar":
-            solaire += production_solaire_w(
+            brute_pv = production_solaire_w(
                 irradiance_w_m2,
                 s.surface_m2,
                 s.rendement_pv if s.rendement_pv is not None else RENDEMENT_PV_DEFAUT,
             )
+            if s.puissance_nominale_w is not None and s.puissance_nominale_w > 0:
+                brute_pv = min(brute_pv, s.puissance_nominale_w)
+            solaire += brute_pv
         elif s.type == "wind":
             brute = production_eolienne_w(
                 vitesse_vent_m_s,

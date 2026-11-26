@@ -44,7 +44,9 @@ def _routes(agent: Agent) -> dict:
     def decisions(_body):
         with agent.db.tx() as cur:
             cur.execute(
-                "SELECT decision_id, stock_id, action, power_w, source, execution_status, rejection_rule, rejection_reason, executed_at"
+                "SELECT decision_id, stock_id, action, power_w, source, execution_status,"
+                " transmission_verified, verification_details, prediction_id, rule_triggered, expected_soc_pct,"
+                " rejection_rule, rejection_reason, executed_at"
                 " FROM local_decisions ORDER BY created_at DESC LIMIT 50"
             )
             return 200, cur.fetchall()

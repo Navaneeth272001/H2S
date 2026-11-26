@@ -27,17 +27,18 @@ DEFAULT_SOURCES = [
     {
         "source_id": 29,
         "type": "solar",
-        "surface_m2": 10.0,
+        "surface_m2": 0.9091,
         "rendement_pv": 0.22,
+        "puissance_nominale_w": 200.0,
     },
     {
         "source_id": 30,
         "type": "wind",
-        "diametre_rotor_m": 3.0,
+        "diametre_rotor_m": 1.2,
         "rendement_eolien": 0.35,
         "vent_demarrage_m_s": 3.0,
         "vent_arret_m_s": 25.0,
-        "puissance_nominale_w": 2000.0,
+        "puissance_nominale_w": 200.0,
     },
 ]
 
@@ -127,6 +128,14 @@ def update_agent_json(config_path: Path) -> dict:
 
     if not raw.get("weather_topic"):
         raw["weather_topic"] = "h2s/site4/weather/status"
+
+    if not raw.get("cloud_mqtt"):
+        raw["cloud_mqtt"] = {
+            "host": "mqtt.dev.h2splug.com",
+            "port": 8883,
+            "tls": True,
+            "password_file": "/etc/h2s-agent/mqtt.secret",
+        }
 
     config_path.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return raw

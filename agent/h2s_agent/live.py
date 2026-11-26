@@ -21,6 +21,9 @@ from .storage import Database
 
 INTERVAL_S = 5
 MAX_AGE = dt.timedelta(seconds=10)
+#: Passerelle RPi (H2S_Shelly_RPi) : sondage à la minute (POLL_INTERVAL=60s). Une fenêtre de 65s permet au canal
+#: temps réel de rester actif entre deux passages du collecteur minute sans présenter de donnée périmée (> 1 min).
+GATEWAY_MAX_AGE = dt.timedelta(seconds=65)
 
 
 class LiveTransport(Protocol):
@@ -36,6 +39,8 @@ class LivePublisher:
         stocks: Callable[[], list[int]],
         now: Callable[[], dt.datetime],
         transport: LiveTransport | None = None,
+        control_state: Callable[[int], dict | None] | None = None,
+        max_age: dt.timedelta = MAX_AGE,
     ) -> None:
         self._db = db
         self._site = site
@@ -43,9 +48,11 @@ class LivePublisher:
         self._stocks = stocks
         self._now = now
         self.transport = transport
+        self._control_state = control_state
+        self._max_age = max_age
 
     def snapshot(self, now: dt.datetime | None = None) -> dict | None:
-        """Instantané du site, ou ``None`` si aucun relevé de moins de 10 secondes (rien de périmé n'est présenté comme instantané)."""
+        """Instantané du site, ou ``None`` si aucun relevé récent dans la fenêtre ``max_age``."""
         now = now or self._now()
         site = self._site()
         devices = self._devices()
@@ -54,10 +61,11 @@ class LivePublisher:
             return None
         with self._db.tx() as cur:
             cur.execute(
-                "SELECT DISTINCT ON (device_id, data_type) device_id, data_type, value, measurement_timestamp AS at FROM local_measurements"
+                "SELECT DISTINCT ON (device_id, data_type) device_id, data_type, value, measurement_timestamp AS at,"
+                " coalesce(is_simulated, FALSE) AS is_simulated FROM local_measurements"
                 " WHERE device_id = ANY(%s) AND data_type IN ('power_w', 'soc_pct') AND measurement_timestamp > %s AND measurement_timestamp <= %s"
                 " ORDER BY device_id, data_type, measurement_timestamp DESC",
-                (keys, now - MAX_AGE, now + dt.timedelta(seconds=5)),
+                (keys, now - self._max_age, now + dt.timedelta(seconds=5)),
             )
             rows = cur.fetchall()
         if not rows:
@@ -74,13 +82,14 @@ class LivePublisher:
                 continue
             value = max(0.0, float(r["value"]))
             role = roles.get(r["device_id"], "CONSUMPTION")
-            per_device.append(
-                {
-                    "device": r["device_id"],
-                    "role": role,
-                    "power_w": round(value, 1),
-                }
-            )
+            dev_entry = {
+                "device": r["device_id"],
+                "role": role,
+                "power_w": round(value, 1),
+            }
+            if r.get("is_simulated"):
+                dev_entry["is_simulated"] = True
+            per_device.append(dev_entry)
             vus.setdefault(role, set()).add(r["device_id"])
             if role == "PRODUCTION":
                 production = (production or 0.0) + value
@@ -115,7 +124,7 @@ class LivePublisher:
         if production is None and consumption is None and not socs:
             return None
         measured_at = min(r["at"] for r in rows)
-        return {
+        out = {
             "v": 1,
             "type": "live",
             "site_id": site,
@@ -125,6 +134,13 @@ class LivePublisher:
             "soc": socs,
             "devices": per_device,
         }
+        if self._control_state is not None:
+            controls = {
+                str(s): st for s in self._stocks() if (st := self._control_state(s)) is not None
+            }
+            if controls:
+                out["battery_control"] = controls
+        return out
 
     def tick(self) -> bool:
         if self.transport is None:

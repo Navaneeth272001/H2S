@@ -59,7 +59,7 @@ CONFIDENCE_MEDIUM = 70.0
 
 MODEL_NAMES = [
     "production_1h", "production_24h",
-    "consumption_1h", "consumption_24h_fallback",
+    "consumption_1h", "consumption_24h", "consumption_24h_fallback",
     "weather_1h", "weather_24h",
     "price_1h", "price_24h",
 ]

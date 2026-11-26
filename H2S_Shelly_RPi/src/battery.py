@@ -49,6 +49,10 @@ class BatteryReading:
     action: str
     simulated_production_w: float | None = None
     simulated_surplus_w: float | None = None
+    control_signal_active: bool = False
+    last_command_id: str | None = None
+    last_decision_id: str | None = None
+    command_source: str | None = None
 
     def to_dict(self) -> dict:
         ts = self.timestamp.isoformat()
@@ -68,6 +72,10 @@ class BatteryReading:
             "action": self.action,
             "simulated_production_w": self.simulated_production_w,
             "simulated_surplus_w": self.simulated_surplus_w,
+            "control_signal_active": self.control_signal_active,
+            "last_command_id": self.last_command_id,
+            "last_decision_id": self.last_decision_id,
+            "command_source": self.command_source,
         }
 
     def to_h2s_payload(self) -> dict:
@@ -75,7 +83,7 @@ class BatteryReading:
         ts = self.timestamp.isoformat()
         if not ts.endswith("Z") and "+" not in ts:
             ts += "Z"
-        return {
+        payload = {
             "timestamp": ts,
             "soc_pct": round(self.soc_pct, 2),
             "power_charge_w": round(self.power_charge_w, 1),
@@ -84,7 +92,16 @@ class BatteryReading:
             "current_a": round(self.current_a, 3),
             "temperature_c": round(self.temperature_c, 1),
             "is_simulated": self.is_simulated,
+            "action": self.action,
+            "control_signal_active": self.control_signal_active,
         }
+        if self.last_command_id is not None:
+            payload["last_command_id"] = self.last_command_id
+        if self.last_decision_id is not None:
+            payload["last_decision_id"] = self.last_decision_id
+        if self.command_source is not None:
+            payload["command_source"] = self.command_source
+        return payload
 
 
 def estimate_simulated_production_w(ghi_w_m2: float | None, peak_power_w: float) -> float:
@@ -125,21 +142,49 @@ class BatteryManager:
         self.charge_power_w = charge_power_w
         self.current_action = "STANDBY"
         self._explicit_action: Optional[str] = None
+        self._explicit_power_w: Optional[float] = None
+        self.last_command_id: Optional[str] = None
+        self.last_decision_id: Optional[str] = None
+        self.last_command_at: Optional[datetime] = None
+        self.command_source: Optional[str] = None
         self._physical_driver = None
-        if BATTERY_SOURCE == "socketry":
+        if BATTERY_SOURCE in ("socketry", "auto"):
             from .jackery_api import JackeryClient
             self._physical_driver = JackeryClient()
         elif BATTERY_SOURCE != "simulation":
-            raise ValueError(f"Unsupported BATTERY_SOURCE={BATTERY_SOURCE!r}; use simulation or socketry")
+            raise ValueError(f"Unsupported BATTERY_SOURCE={BATTERY_SOURCE!r}; use simulation, socketry, or auto")
 
-    def set_action(self, action: str):
-        """Update current operational action from AI decision: CHARGE, DISCHARGE, STANDBY."""
+    def set_action(
+        self,
+        action: str,
+        power_w: Optional[float] = None,
+        command_id: Optional[str] = None,
+        decision_id: Optional[str] = None,
+        source: Optional[str] = None,
+        timestamp: Optional[datetime] = None,
+    ):
+        """Update current operational action from control unit / AI decision: CHARGE, DISCHARGE, STANDBY."""
         valid_actions = ("CHARGE", "DISCHARGE", "STANDBY")
         norm = action.upper().strip()
         if norm in valid_actions:
             self.current_action = norm
             self._explicit_action = norm
-            logger.info(f"Battery {self.name} action set to {self.current_action}")
+            self._explicit_power_w = float(power_w) if (power_w is not None and float(power_w) > 0) else None
+            if command_id is not None:
+                self.last_command_id = str(command_id)
+            if decision_id is not None:
+                self.last_decision_id = str(decision_id)
+            if source is not None:
+                self.command_source = str(source)
+            self.last_command_at = timestamp or datetime.now(timezone.utc)
+            logger.info(
+                "Battery %s action set to %s (power_w=%s, command_id=%s, decision_id=%s)",
+                self.name,
+                self.current_action,
+                self._explicit_power_w,
+                self.last_command_id,
+                self.last_decision_id,
+            )
         else:
             logger.warning(f"Unknown battery action {action}, keeping {self.current_action}")
 
@@ -158,7 +203,7 @@ class BatteryManager:
         Run the simulation model. The async collector uses update_async when
         the socketry physical source is enabled.
         """
-        if self._physical_driver is not None:
+        if self._physical_driver is not None and BATTERY_SOURCE == "socketry":
             raise RuntimeError("BATTERY_SOURCE=socketry requires awaiting update_async(); refusing simulated data")
         if action:
             self.set_action(action)
@@ -170,19 +215,16 @@ class BatteryManager:
         measured_site_load_w = max(0.0, float(active_load_w if site_load_w is None else site_load_w))
         priority_load_w = max(0.0, float(active_load_w))
 
-        # When running autonomously in the collector loop (no explicit STANDBY forced),
-        # derive the active regime from the digital twin's net power balance so that
-        # charge/discharge power, current, voltage, and temperature are always active.
-        if action is None and self._explicit_action is None and BATTERY_SOURCE == "simulation":
+        # Without an explicit control order, stay in STANDBY unless real renewable surplus
+        # or priority load deficit requires local balancing. Never invent night charging.
+        if action is None and self._explicit_action is None and BATTERY_SOURCE in ("simulation", "auto"):
             prod_cand = max(0.0, float(0.0 if simulated_production_w is None else simulated_production_w))
-            if prod_cand > measured_site_load_w and self.soc_pct < 100.0:
+            if prod_cand > measured_site_load_w and self.soc_pct < 95.0:
                 self.current_action = "CHARGE"
-            elif (measured_site_load_w > prod_cand or priority_load_w > 0) and self.soc_pct > 10.0:
+            elif (measured_site_load_w > prod_cand and priority_load_w > 0) and self.soc_pct > 15.0:
                 self.current_action = "DISCHARGE"
-            elif self.soc_pct < 95.0:
-                self.current_action = "CHARGE"
             else:
-                self.current_action = "DISCHARGE"
+                self.current_action = "STANDBY"
 
         default_production = self.charge_power_w if self.current_action == "CHARGE" else 0.0
         production_w = max(0.0, float(
@@ -193,16 +235,18 @@ class BatteryManager:
         p_discharge = 0.0
 
         if self.current_action == "DISCHARGE":
-            if BATTERY_SOURCE == "simulation":
+            if BATTERY_SOURCE in ("simulation", "auto"):
                 # Virtual generation serves load first; the battery model supplies
-                # the remaining priority/site load when DISCHARGE is active.
+                # the remaining priority/site load (or explicit commanded power) when DISCHARGE is active.
                 load_to_serve = priority_load_w if priority_load_w > 0 else measured_site_load_w
                 if simulated_production_w is None:
-                    net_discharge = load_to_serve
+                    net_discharge = load_to_serve if load_to_serve > 0 else (self._explicit_power_w or 0.0)
                 else:
                     net_discharge = max(0.0, load_to_serve - production_w)
                     if net_discharge <= 0.0:
-                        net_discharge = load_to_serve if load_to_serve > 0 else 150.0
+                        net_discharge = load_to_serve if load_to_serve > 0 else (self._explicit_power_w or 0.0)
+                if self._explicit_power_w is not None and self._explicit_power_w > 0 and net_discharge > 0:
+                    net_discharge = min(net_discharge, self._explicit_power_w)
                 p_discharge = max(0.0, min(net_discharge, self.max_power_w))
                 d_energy_wh = p_discharge * (dt_seconds / 3600.0)
                 d_soc = (d_energy_wh / self.capacity_wh) * 100.0
@@ -210,9 +254,18 @@ class BatteryManager:
             p_charge = 0.0
 
         elif self.current_action == "CHARGE":
-            if BATTERY_SOURCE == "simulation":
-                charge_input = simulated_surplus_w if simulated_surplus_w > 0 else self.charge_power_w
-                p_charge = min(charge_input, self.max_power_w)
+            if BATTERY_SOURCE in ("simulation", "auto"):
+                if simulated_production_w is None:
+                    charge_input = self._explicit_power_w if (self._explicit_power_w and self._explicit_power_w > 0) else (
+                        simulated_surplus_w if simulated_surplus_w > 0 else self.charge_power_w
+                    )
+                else:
+                    charge_input = (
+                        self._explicit_power_w
+                        if (self._explicit_power_w is not None and self._explicit_power_w > 0)
+                        else simulated_surplus_w
+                    )
+                p_charge = min(max(0.0, charge_input), self.max_power_w)
                 d_energy_wh = p_charge * (dt_seconds / 3600.0)
                 d_soc = (d_energy_wh / self.capacity_wh) * 100.0
                 self.soc_pct = min(100.0, self.soc_pct + d_soc)
@@ -251,6 +304,10 @@ class BatteryManager:
             action=self.current_action,
             simulated_production_w=production_w,
             simulated_surplus_w=simulated_surplus_w,
+            control_signal_active=self._explicit_action is not None,
+            last_command_id=self.last_command_id,
+            last_decision_id=self.last_decision_id,
+            command_source=self.command_source,
         )
 
     async def update_async(
@@ -285,9 +342,20 @@ class BatteryManager:
         try:
             phys = await self._physical_driver.read_battery()
         except Exception as exc:
+            if BATTERY_SOURCE == "auto":
+                logger.warning("Physical Jackery read unavailable (%s); falling back to simulation", exc)
+                return self.update(
+                    active_load_w,
+                    dt_seconds=dt_seconds,
+                    timestamp=ts,
+                    simulated_production_w=simulated_production_w,
+                    site_load_w=site_load_w,
+                    site_load_complete=site_load_complete,
+                )
             logger.error("Physical Jackery read failed; skipping battery sample: %s", exc)
             return None
 
+        self.soc_pct = max(0.0, min(100.0, float(phys["soc_pct"])))
         return BatteryReading(
             timestamp=ts,
             stock_id=self.stock_id,
@@ -300,6 +368,10 @@ class BatteryManager:
             temperature_c=phys["temperature_c"],
             is_simulated=False,
             action=self.current_action,
+            control_signal_active=self._explicit_action is not None,
+            last_command_id=self.last_command_id,
+            last_decision_id=self.last_decision_id,
+            command_source=self.command_source,
         )
 
 

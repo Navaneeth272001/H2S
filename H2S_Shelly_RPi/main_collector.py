@@ -31,6 +31,7 @@ from src.mqtt_publisher import (
     publish_energy_minute, publish_energy_hourly,
     publish_weather_hourly, publish_weather_status_h2s, publish_etat,
     publish_battery_minute, publish_battery_status_h2s, publish_decision_report,
+    publish_command_ack, verify_agent_command_signature,
     publish_device_status_h2s,
     set_ordres_callback, get_mqtt_client, disconnect_mqtt
 )
@@ -95,16 +96,96 @@ async def _persist_shelly_report(action: str, report: dict):
         if commands or errors:
             await db_session.commit()
 
+def _build_ack_payload(
+    action: str,
+    report: dict,
+    command_id: str | None = None,
+    decision_id: str | None = None,
+    power_w: float | None = None,
+    source: str | None = None,
+    stock_id: int = BATTERY_STOCK_ID,
+) -> dict:
+    """Build structured hardware execution acknowledgment for h2s/site4/commands/ack."""
+    commands = report.get("commands") or []
+    errors = report.get("errors") or []
+    report_status = str(report.get("status", "UNKNOWN")).upper()
+    if report_status in ("COMPLETED", "MAINTAINED"):
+        transmission_status = "TRANSMITTED_VERIFIED"
+    elif report_status == "SIMULATED":
+        transmission_status = "TRANSMITTED_SIMULATED"
+    elif report_status == "PARTIAL":
+        transmission_status = "PARTIAL"
+    else:
+        transmission_status = "FAILED"
+
+    switched_on = [
+        {
+            "device_id": item.get("device_id"),
+            "name": item.get("name"),
+            "verified": item.get("verified"),
+            "power_after_w": item.get("measurement_after_w"),
+        }
+        for item in commands
+        if item.get("target_state") is True
+    ]
+    switched_off = [
+        {
+            "device_id": item.get("device_id"),
+            "name": item.get("name"),
+            "verified": item.get("verified"),
+            "power_after_w": item.get("measurement_after_w"),
+        }
+        for item in commands
+        if item.get("target_state") is False
+    ]
+    return {
+        "command_id": command_id or report.get("correlation_id"),
+        "decision_id": decision_id,
+        "correlation_id": report.get("correlation_id"),
+        "stock_id": stock_id,
+        "action": action,
+        "power_w": power_w,
+        "source": source,
+        "transmission_status": transmission_status,
+        "execution_mode": report.get("execution_mode", "simulation"),
+        "battery_mode_applied": action,
+        "relays_switched_on": switched_on,
+        "relays_switched_off": switched_off,
+        "relays_failed": errors,
+        "consumption_effect": report.get("consumption_effect"),
+        "executed_at": report.get("completed_at") or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+
+
 def _handle_ordre(data: dict):
     """Callback for incoming cloud/agent orders on the ordres topic (or local decision)."""
     logger.info("Received battery order")
     # Extract action: directly or from inner payload
     action = None
+    command_id = None
+    decision_id = None
     correlation_id = None
     expires_at = None
+    power_w = None
+    source = None
     if isinstance(data, dict):
-        correlation_id = data.get("command_id") or data.get("correlation_id") or data.get("decision_id")
+        command_id = data.get("command_id")
+        decision_id = data.get("decision_id")
+        correlation_id = command_id or data.get("correlation_id") or decision_id
         expires_at = data.get("expires_at")
+        power_w = data.get("power_w")
+        source = data.get("source") or data.get("origin")
+        if "signature" in data and "command_id" in data and not verify_agent_command_signature(data):
+            logger.error("Rejecting local command %s with invalid H2S-COMMAND-V1 signature", correlation_id)
+            publish_command_ack({
+                "command_id": command_id,
+                "decision_id": decision_id,
+                "correlation_id": correlation_id,
+                "stock_id": BATTERY_STOCK_ID,
+                "action": str(data.get("action", "UNKNOWN")),
+                "transmission_status": "REJECTED_SIGNATURE",
+            })
+            return
         if "action" in data:
             action = str(data["action"])
         elif "payload" in data:
@@ -113,8 +194,12 @@ def _handle_ordre(data: dict):
                 if not isinstance(inner, dict):
                     raise ValueError("order payload must be an object")
                 action = inner.get("action")
-                correlation_id = correlation_id or inner.get("command_id") or inner.get("decision_id")
+                command_id = command_id or inner.get("command_id")
+                decision_id = decision_id or inner.get("decision_id")
+                correlation_id = correlation_id or command_id or decision_id
                 expires_at = expires_at or inner.get("expires_at")
+                power_w = power_w if power_w is not None else inner.get("power_w")
+                source = source or inner.get("source") or inner.get("origin")
             except Exception:
                 pass
         elif "command" in data:
@@ -137,13 +222,36 @@ def _handle_ordre(data: dict):
             report = {"status": "REJECTED_EXPIRED", "correlation_id": correlation_id,
                       "action": action_clean, "strategy": "shelly_indirect"}
             publish_decision_report(action_clean, report)
+            publish_command_ack({
+                "command_id": command_id,
+                "decision_id": decision_id,
+                "correlation_id": correlation_id,
+                "stock_id": BATTERY_STOCK_ID,
+                "action": action_clean,
+                "transmission_status": "REJECTED_EXPIRED",
+            })
             logger.warning("Rejecting expired or invalid battery order %s", correlation_id)
             return
         logger.info(f"Dispatching decision action to Shelly relays (Chemin B): {action_clean}")
-        coro = _execute_and_report_decision(action_clean, str(correlation_id) if correlation_id else str(uuid.uuid4()))
+        coro = _execute_and_report_decision(
+            action_clean,
+            str(correlation_id) if correlation_id else str(uuid.uuid4()),
+            command_id=str(command_id) if command_id else None,
+            decision_id=str(decision_id) if decision_id else None,
+            power_w=float(power_w) if power_w is not None else None,
+            source=str(source) if source else None,
+        )
         asyncio.run_coroutine_threadsafe(coro, _main_loop)
 
-async def _execute_and_report_decision(action: str, correlation_id: str | None = None):
+
+async def _execute_and_report_decision(
+    action: str,
+    correlation_id: str | None = None,
+    command_id: str | None = None,
+    decision_id: str | None = None,
+    power_w: float | None = None,
+    source: str | None = None,
+):
     try:
         async with _command_lock:
             if correlation_id:
@@ -160,11 +268,26 @@ async def _execute_and_report_decision(action: str, correlation_id: str | None =
                     publish_decision_report(action, duplicate)
                     return
             battery_mgr = get_battery_manager()
-            battery_mgr.set_action(action)
+            battery_mgr.set_action(
+                action,
+                power_w=power_w,
+                command_id=command_id or correlation_id,
+                decision_id=decision_id,
+                source=source,
+            )
             report = await execute_battery_decision(
                 _http_session, action, SHELLY_DEVICES, correlation_id=correlation_id
             )
             await _persist_shelly_report(action, report)
+            ack = _build_ack_payload(
+                action=action,
+                report=report,
+                command_id=command_id or correlation_id,
+                decision_id=decision_id,
+                power_w=power_w,
+                source=source,
+            )
+            publish_command_ack(ack)
             publish_decision_report(action, report)
     except Exception as e:
         logger.error(f"Error executing battery decision {action}: {e}")
@@ -201,11 +324,10 @@ async def main():
     production_sim = ProductionSimulator()
 
     async with AsyncSessionLocal() as db_session:
-        if BATTERY_ENABLED and BATTERY_SOURCE == "simulation":
-            # Resume the digital twin's last simulated SoC across collector restarts.
+        if BATTERY_ENABLED and BATTERY_SOURCE in ("simulation", "auto"):
+            # Resume the digital twin's last battery SoC across collector restarts.
             last_soc = await db_session.scalar(
                 select(BatteryMinute.soc_pct)
-                .where(BatteryMinute.is_simulated.is_(True))
                 .order_by(BatteryMinute.timestamp.desc())
                 .limit(1)
             )
@@ -294,6 +416,7 @@ async def main():
                         energy_total_wh=prod.energy_total_wh,
                         irradiance_w_m2=weather_now.get("ghi") if weather_now else None,
                         wind_speed_m_s=weather_now.get("wind_speed") if weather_now else None,
+                        is_simulated=prod.is_simulated,
                     )
                     db_session.add(pm)
 
@@ -305,6 +428,7 @@ async def main():
                         power_w=prod.power_w,
                         energy_minute_wh=prod.energy_wh,
                         timestamp=now,
+                        is_simulated=prod.is_simulated,
                     )
                     publish_device_status_h2s(
                         device_id=prod.device_id,
@@ -315,6 +439,7 @@ async def main():
                         energy_total_wh=prod.energy_total_wh,
                         power_factor=prod.power_factor,
                         timestamp=now,
+                        is_simulated=prod.is_simulated,
                     )
                     buffers[dev_id]["energy"] += prod.energy_wh
                     buffers[dev_id]["p"] += prod.power_w
@@ -323,6 +448,7 @@ async def main():
                     buffers[dev_id]["ic"] += 1
                     buffers[dev_id]["v"] += prod.voltage_v
                     buffers[dev_id]["vc"] += 1
+                    buffers[dev_id]["sim"] = bool(prod.is_simulated)
 
                 for res in results:
                     dev_id = res["device_id"]
@@ -333,6 +459,7 @@ async def main():
                         power = res["power_w"]
                         current = res["current_a"]
                         voltage = res["voltage_v"]
+                        is_sim = bool(res.get("is_simulated", False))
                         energy_minute_wh = round(power * POLL_INTERVAL / 3600.0, 3) if power is not None else None
 
                         # Persist measurements actually supplied by the configured Shelly component.
@@ -349,7 +476,8 @@ async def main():
                             measurement_timestamp=_as_datetime(res.get("measurement_timestamp")),
                             energy_total_wh=res.get("energy_total_wh"),
                             shelly_model=(res.get("identity") or {}).get("model"),
-                            shelly_firmware=(res.get("identity") or {}).get("fw_id")
+                            shelly_firmware=(res.get("identity") or {}).get("fw_id"),
+                            is_simulated=is_sim,
                         )
                         db_session.add(em)
 
@@ -361,7 +489,8 @@ async def main():
                                 voltage_v=voltage,
                                 power_w=power,
                                 energy_minute_wh=energy_minute_wh,
-                                timestamp=now
+                                timestamp=now,
+                                is_simulated=is_sim,
                             )
                             publish_device_status_h2s(
                                 device_id=dev_id,
@@ -371,7 +500,8 @@ async def main():
                                 energy_wh=energy_minute_wh,
                                 energy_total_wh=res.get("energy_total_wh"),
                                 power_factor=res.get("power_factor"),
-                                timestamp=now
+                                timestamp=now,
+                                is_simulated=is_sim,
                             )
 
                         # Integrate energy only from measured active power.
@@ -379,6 +509,7 @@ async def main():
                             buffers[dev_id]["energy"] += energy_minute_wh
                             buffers[dev_id]["p"] += power
                             buffers[dev_id]["c"] += 1
+                            buffers[dev_id]["sim"] = buffers[dev_id].get("sim", False) or is_sim
                             if current is not None:
                                 buffers[dev_id]["i"] += current
                                 buffers[dev_id]["ic"] += 1
@@ -468,7 +599,8 @@ async def main():
                             voltage_v=b_reading.voltage_v,
                             current_a=b_reading.current_a,
                             temperature_c=b_reading.temperature_c,
-                            timestamp=now
+                            timestamp=now,
+                            is_simulated=b_reading.is_simulated,
                         )
 
                         # Publish battery status to local broker for h2s_agent
@@ -480,7 +612,13 @@ async def main():
                             voltage_v=b_reading.voltage_v,
                             current_a=b_reading.current_a,
                             temperature_c=b_reading.temperature_c,
-                            timestamp=now
+                            timestamp=now,
+                            action=b_reading.action,
+                            is_simulated=b_reading.is_simulated,
+                            control_signal_active=b_reading.control_signal_active,
+                            last_command_id=b_reading.last_command_id,
+                            last_decision_id=b_reading.last_decision_id,
+                            command_source=b_reading.command_source,
                         )
 
                 await db_session.commit()
@@ -547,7 +685,8 @@ async def main():
                                 avg_power_w=round(b["p"] / b["c"], 1),
                                 total_energy_wh=round(b["energy"], 2),
                                 start_time=hour_start,
-                                end_time=hour_end
+                                end_time=hour_end,
+                                is_simulated=bool(b.get("sim", dev_id in PRODUCTION_SOURCES)),
                             )
                             
                     await db_session.commit()

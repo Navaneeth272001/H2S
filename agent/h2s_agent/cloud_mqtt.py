@@ -398,7 +398,8 @@ class RawForwarder:
         since = self.cursor()
         with self.db.tx() as cur:
             cur.execute(
-                "SELECT measurement_id, device_id, data_type, value, unit, measurement_timestamp FROM local_measurements"
+                "SELECT measurement_id, device_id, data_type, value, unit, measurement_timestamp,"
+                " coalesce(is_simulated, FALSE) AS is_simulated FROM local_measurements"
                 " WHERE measurement_id > %s ORDER BY measurement_id LIMIT %s",
                 (since, self.batch),
             )
@@ -413,6 +414,7 @@ class RawForwarder:
                 "value": float(r["value"]),
                 "unit": r["unit"],
                 "at": r["measurement_timestamp"].isoformat().replace("+00:00", "Z"),
+                **({"is_simulated": True} if r.get("is_simulated") else {}),
             }
             for r in rows
             if r["measurement_timestamp"] >= floor

@@ -289,6 +289,16 @@ def run_consumption(obs, n_trials, results, frames):
                                          bundle["params"]["energy_total_wh"], gap=h, algo="xgb")
         results[name] = rep
         frames[name] = (X, y, (masks[0], masks[1], hourly_test))
+        if name == "consumption_24h_fallback":
+            # Also export canonical 'consumption_24h' model bundle & predictions expected by ModelVersion (I3).
+            alias_bundle = dict(bundle, name="consumption_24h")
+            joblib.dump(alias_bundle, C.MODELS_DIR / "consumption_24h.pkl", compress=3)
+            pred_csv = C.MODELS_DIR / "predictions" / f"{name}.csv"
+            if pred_csv.exists():
+                (C.MODELS_DIR / "predictions" / "consumption_24h.csv").write_text(
+                    pred_csv.read_text(encoding="utf-8"), encoding="utf-8"
+                )
+            results["consumption_24h"] = rep
 
 
 def run_baselines(frames, results, rnn: bool = True):

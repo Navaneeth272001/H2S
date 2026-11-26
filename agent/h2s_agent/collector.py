@@ -55,6 +55,7 @@ class Collector:
         clock_synced: Callable[[], bool],
         site: Callable[[], str],
         role_of: Callable[[int], str] | None = None,
+        on_command_ack: Callable[[bytes], object] | None = None,
     ) -> None:
         self._db = db
         # Rôle énergétique d'un équipement (E181) : celui du cloud s'il est connu, sinon celui d'agent.json.
@@ -62,6 +63,7 @@ class Collector:
         self._role_of = role_of or (lambda device_id: defaults.get(device_id, "CONSUMPTION"))
         self._buffer = buffer
         self._config = config
+        self._on_command_ack = on_command_ack
         # Sources de production déclarées du site : elles alimentent le calcul théorique de §4.1.4. La
         # liste peut être vide — un site sans source déclarée envoie alors trois zéros, ce qui est la
         # bonne réponse et non une absence de réponse.
@@ -74,6 +76,7 @@ class Collector:
         self.last_parse_ms: int | None = None
         self._lock = threading.Lock()
         self._routes: dict[str, Callable[[bytes, dt.datetime], list[parsers.Reading]]] = {}
+        self._ack_topics: set[str] = set()
         for d in config.devices:
             for topic in d.topics():
                 # Le parseur dépend du SUJET, pas seulement du type d'équipement : une prise Shelly publie
@@ -88,6 +91,8 @@ class Collector:
                 self._routes[topic] = self._bind(parse, d.device_id)
         for b in config.batteries:
             self._routes[b.status_topic] = self._bind(parsers.h2s_battery, b.stock_id)
+            if b.command_prefix and self._on_command_ack is not None:
+                self._ack_topics.add(f"{b.command_prefix.rstrip('/')}/ack")
         if config.weather_topic:
             self._routes[config.weather_topic] = self._bind(parsers.h2s_weather)
 
@@ -96,11 +101,18 @@ class Collector:
         return lambda payload, at: fn(*lead, payload, at, self._synced())
 
     def topics(self) -> list[str]:
-        return sorted(self._routes)
+        return sorted(set(self._routes) | self._ack_topics)
 
     def on_message(self, topic: str, payload: bytes) -> int:
         """Traite un message ; renvoie le nombre de relevés écrits. Ne lève jamais : un message faux est compté et écarté."""
         started = time.monotonic()
+        if topic in self._ack_topics and self._on_command_ack is not None:
+            try:
+                ok = bool(self._on_command_ack(payload))
+            except Exception as exc:
+                LOG.warning("accusé de commande invalide sur %s : %s", topic, exc)
+                return 0
+            return 1 if ok else 0
         route = self._routes.get(topic)
         if route is None:
             return 0
@@ -124,7 +136,7 @@ class Collector:
             for r in readings:
                 cur.execute(
                     "INSERT INTO local_measurements (site_id, device_id, device_type, data_type, value, unit, measurement_timestamp,"
-                    " received_timestamp, data_quality, source) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'MQTT')"
+                    " received_timestamp, data_quality, source, is_simulated) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'MQTT', %s)"
                     " ON CONFLICT ON CONSTRAINT unique_local_measurement DO NOTHING",
                     (
                         self._site(),
@@ -136,6 +148,7 @@ class Collector:
                         r.at,
                         received,
                         r.quality,
+                        bool(getattr(r, "is_simulated", False)),
                     ),
                 )
                 written += cur.rowcount
@@ -181,7 +194,8 @@ class Collector:
                 return 0
             cur.execute(
                 "SELECT device_id, device_type, data_type, date_bin('5 minutes', measurement_timestamp, TIMESTAMPTZ '1970-01-01') AS w,"
-                " avg(value) AS avg, min(value) AS min, max(value) AS max, count(*) AS n, bool_or(data_quality <> 'OK') AS estimated"
+                " avg(value) AS avg, sum(value) AS sum, min(value) AS min, max(value) AS max, count(*) AS n,"
+                " bool_or(data_quality <> 'OK') AS estimated, bool_or(coalesce(is_simulated, FALSE)) AS simulated"
                 " FROM local_measurements WHERE device_type IN ('device', 'weather') AND measurement_timestamp >= %s AND measurement_timestamp < %s"
                 " GROUP BY 1, 2, 3, 4 ORDER BY 4, 1, 3",
                 (start, end),
@@ -213,16 +227,21 @@ class Collector:
         windows: dict[tuple, dict] = {}
         for r in rows:
             key = (r["device_id"], r["device_type"], r["w"])
-            entry = windows.setdefault(key, {"values": {}, "estimated": False})
+            entry = windows.setdefault(key, {"values": {}, "estimated": False, "from_counter": False})
             entry["estimated"] = entry["estimated"] or r["estimated"]
             if r["data_type"] in ("energy_total_wh", "energy_injected_total_wh"):
                 if r["data_type"] == counter_of(r["device_id"]) and (r["device_id"], r["w"]) in energy:
                     entry["values"]["energy_wh"] = round(energy[(r["device_id"], r["w"])], 3)
+                    entry["from_counter"] = True
+            elif r["data_type"] == "energy_wh":
+                # Ne jamais écraser l'énergie issue du compteur cumulé par la moyenne des pas d'une minute ;
+                # en l'absence de compteur cumulé, l'énergie de la fenêtre de 5 min est la SOMME des pas (et non leur moyenne).
+                if not entry["from_counter"]:
+                    entry["values"]["energy_wh"] = round(float(r["sum"]), 3)
             elif r["data_type"] in (
                 "power_w",
                 "current_a",
                 "voltage_v",
-                "energy_wh",
                 "power_factor",
                 "temperature_c",
                 "irradiance_w_m2",
@@ -262,7 +281,7 @@ class Collector:
             for r in rows:
                 cur.execute(
                     "INSERT INTO local_aggregated (site_id, device_id, data_type, avg_value, min_value, max_value, count, aggregation_period,"
-                    " period_start, period_end) VALUES (%s, %s, %s, %s, %s, %s, %s, '5min', %s, %s)",
+                    " period_start, period_end, is_simulated) VALUES (%s, %s, %s, %s, %s, %s, %s, '5min', %s, %s, %s)",
                     (
                         self._site(),
                         r["device_id"],
@@ -273,6 +292,7 @@ class Collector:
                         r["n"],
                         r["w"],
                         r["w"] + WINDOW,
+                        bool(r.get("simulated", False)),
                     ),
                 )
             # Marque de fin : la plage entière est traitée, même sans mesure, pour ne pas la relire à chaque passage.
@@ -298,6 +318,14 @@ class Collector:
                 " date_trunc('hour', measurement_timestamp), date_trunc('hour', measurement_timestamp) + interval '1 hour'"
                 " FROM local_measurements WHERE data_type = 'power_w' AND device_type = 'device' AND measurement_timestamp >= %s"
                 " AND measurement_timestamp < %s GROUP BY 2, 3, 9, 10",
+                (self._site(), start, end),
+            )
+            cur.execute(
+                "INSERT INTO local_aggregated (site_id, device_id, data_type, avg_value, min_value, max_value, count, aggregation_period,"
+                " period_start, period_end) SELECT %s, device_id, 'energy_wh', max(value) - min(value), min(value), max(value), count(*), '1h',"
+                " date_trunc('hour', measurement_timestamp), date_trunc('hour', measurement_timestamp) + interval '1 hour'"
+                " FROM local_measurements WHERE data_type = 'energy_total_wh' AND device_type = 'device' AND measurement_timestamp >= %s"
+                " AND measurement_timestamp < %s GROUP BY 2, 9, 10 HAVING count(*) >= 2",
                 (self._site(), start, end),
             )
             cur.execute(

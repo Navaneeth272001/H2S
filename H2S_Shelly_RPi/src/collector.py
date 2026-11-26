@@ -86,6 +86,7 @@ async def fetch_shelly(session: aiohttp.ClientSession, device_id: int, device_in
                 p = float(reading["power_w"])
                 apparent = u * i
                 reading["power_factor"] = round(min(1.0, max(-1.0, p / apparent)), 3) if apparent > 0 else (0.98 if p > 0 else 0.0)
+        reading["is_simulated"] = False
         reading["success"] = True  # device reachable; measurement quality is represented separately
         return reading
     except Exception as e:
@@ -106,6 +107,7 @@ async def fetch_shelly(session: aiohttp.ClientSession, device_id: int, device_in
             "energy_total_wh": None,
             "relay_state": None,
             "measurement_quality": "UNAVAILABLE",
+            "is_simulated": False,
             "success": False
         }
 

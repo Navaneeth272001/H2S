@@ -24,6 +24,7 @@ class EnergyMinute(Base):
     energy_total_wh = Column(Float, nullable=True)
     shelly_model = Column(String, nullable=True)
     shelly_firmware = Column(String, nullable=True)
+    is_simulated = Column(Boolean, default=False)
 
 
 class ShellyCommand(Base):
@@ -87,6 +88,7 @@ class ProductionMinute(Base):
     energy_total_wh = Column(Float)
     irradiance_w_m2 = Column(Float, nullable=True)
     wind_speed_m_s = Column(Float, nullable=True)
+    is_simulated = Column(Boolean, default=True)
 
 
 class EnergyHourly(Base):
@@ -122,9 +124,11 @@ async def init_db():
         await conn.exec_driver_sql("ALTER TABLE energy_minute ADD COLUMN IF NOT EXISTS energy_total_wh FLOAT")
         await conn.exec_driver_sql("ALTER TABLE energy_minute ADD COLUMN IF NOT EXISTS shelly_model VARCHAR")
         await conn.exec_driver_sql("ALTER TABLE energy_minute ADD COLUMN IF NOT EXISTS shelly_firmware VARCHAR")
+        await conn.exec_driver_sql("ALTER TABLE energy_minute ADD COLUMN IF NOT EXISTS is_simulated BOOLEAN DEFAULT FALSE")
         await conn.exec_driver_sql("ALTER TABLE shelly_command ADD COLUMN IF NOT EXISTS result_json VARCHAR")
         await conn.exec_driver_sql("ALTER TABLE battery_minute ADD COLUMN IF NOT EXISTS simulated_production_w FLOAT")
         await conn.exec_driver_sql("ALTER TABLE battery_minute ADD COLUMN IF NOT EXISTS simulated_surplus_w FLOAT")
         await conn.exec_driver_sql("ALTER TABLE production_minute ADD COLUMN IF NOT EXISTS source_type VARCHAR")
         await conn.exec_driver_sql("ALTER TABLE production_minute ADD COLUMN IF NOT EXISTS irradiance_w_m2 FLOAT")
         await conn.exec_driver_sql("ALTER TABLE production_minute ADD COLUMN IF NOT EXISTS wind_speed_m_s FLOAT")
+        await conn.exec_driver_sql("ALTER TABLE production_minute ADD COLUMN IF NOT EXISTS is_simulated BOOLEAN DEFAULT TRUE")

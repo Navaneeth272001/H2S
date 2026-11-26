@@ -61,6 +61,30 @@ def thresholds(
     }
 
 
+def decide_with_trace(
+    soc: float,
+    surplus_w: float,
+    consumption_w: float,
+    t: dict,
+    p_charge_max_w: float,
+    p_discharge_max_w: float,
+    price_eur_kwh: float | None,
+    flexibility_reserved: bool = False,
+) -> tuple[str, float, str]:
+    """(action, puissance W, code_regle) selon §5.1."""
+    low = price_eur_kwh is not None and price_eur_kwh < t["price_low"]
+    high = price_eur_kwh is not None and price_eur_kwh > t["price_high"]
+    if surplus_w > t["surplus_min"] and soc < t["soc_max"] and low:
+        return "CHARGE", min(surplus_w, p_charge_max_w), "CDC_R1_SURPLUS_SOC_BAS_PRIX_BAS"
+    if (consumption_w > t["peak_threshold"] or high) and soc > t["soc_reserve"] and not flexibility_reserved:
+        power = max(0.0, min(min(-surplus_w, max(0.0, consumption_w)), p_discharge_max_w))
+        if power > 0:
+            rule_code = "CDC_R2_PIC_CONSO_DECHARGE" if consumption_w > t["peak_threshold"] else "CDC_R3_PRIX_HAUT_DECHARGE"
+            return "DISCHARGE", power, rule_code
+        return "STANDBY", 0.0, "CDC_R4_STANDBY"
+    return "STANDBY", 0.0, "CDC_R4_STANDBY"
+
+
 def decide(
     soc: float,
     surplus_w: float,
@@ -72,14 +96,17 @@ def decide(
     flexibility_reserved: bool = False,
 ) -> tuple[str, float]:
     """(action, puissance W) selon §5.1."""
-    low = price_eur_kwh is not None and price_eur_kwh < t["price_low"]
-    high = price_eur_kwh is not None and price_eur_kwh > t["price_high"]
-    if surplus_w > t["surplus_min"] and soc < t["soc_max"] and low:
-        return "CHARGE", min(surplus_w, p_charge_max_w)
-    if (consumption_w > t["peak_threshold"] or high) and soc > t["soc_reserve"] and not flexibility_reserved:
-        power = max(0.0, min(min(-surplus_w, max(0.0, consumption_w)), p_discharge_max_w))
-        return ("DISCHARGE", power) if power > 0 else ("STANDBY", 0.0)
-    return "STANDBY", 0.0
+    action, power, _ = decide_with_trace(
+        soc,
+        surplus_w,
+        consumption_w,
+        t,
+        p_charge_max_w,
+        p_discharge_max_w,
+        price_eur_kwh,
+        flexibility_reserved,
+    )
+    return action, power
 
 
 def manual_override(policy: dict | None) -> set[int]:

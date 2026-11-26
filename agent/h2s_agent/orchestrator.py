@@ -39,7 +39,7 @@ from .commands import COMMANDS_STALE_AFTER_S, CommandKey, DeviceCommands, Execut
 from .config import BALANCE_KINDS, AgentConfig
 from .decisions import DecisionManager, Identity
 from .federated import MODEL_TYPE, Federated
-from .live import INTERVAL_S as LIVE_INTERVAL_S
+from .live import GATEWAY_MAX_AGE, INTERVAL_S as LIVE_INTERVAL_S, MAX_AGE as LIVE_MAX_AGE
 from .live import LivePublisher
 from .monitoring import Alerts, Metrics
 from .proofs import Proofs
@@ -137,6 +137,7 @@ class Agent:
             lambda: clock.synced,
             self._site,
             role_of=self._role_of,
+            on_command_ack=lambda ack: self.decisions.acknowledge_command(ack),
         )
         # Clé d'identité qui signe les requêtes : elle signe aussi les preuves locales (E188) et les commandes de batterie (E183).
         self.keys = keys if keys is not None else getattr(cloud, "_keys", None)
@@ -158,6 +159,9 @@ class Agent:
         #: Un ordre poussé est exécuté sur son propre fil ; ce verrou empêche qu'il croise le chien de garde de la boucle.
         self._decision_lock = threading.Lock()
         #: Instantané du site toutes les 5 s (E027) : sans transport temps réel (MQTT, lot 5), la tâche n'est pas planifiée.
+        #: Si tous les équipements du bilan sont lus par la passerelle JSON (H2S_Shelly_RPi, sondage minute), la fenêtre de
+        #: fraîcheur est de 65 s pour que le canal temps réel reste actif entre deux passages du collecteur (I9).
+        all_gateway_json = bool(config.devices) and all(d.kind == "h2s_json" for d in config.devices)
         self.live = LivePublisher(
             db,
             lambda: self.identity.site_id if self.identity else None,
@@ -167,6 +171,8 @@ class Agent:
             lambda: [b.stock_id for b in config.batteries],
             clock.now,
             live_transport,
+            control_state=self.decisions.control_state,
+            max_age=GATEWAY_MAX_AGE if all_gateway_json else LIVE_MAX_AGE,
         )
         #: Prévisions embarquées (§2.18) : aucun modèle LightGBM livré à l'agent (Q-05), point d'accroche seulement.
         self.forecaster: local_policy.Forecaster = local_policy.NO_FORECAST

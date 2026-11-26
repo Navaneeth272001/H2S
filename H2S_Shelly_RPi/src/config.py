@@ -55,8 +55,8 @@ BATTERY_NOMINAL_CAPACITY_WH = float(os.getenv("BATTERY_NOMINAL_CAPACITY_WH", "10
 BATTERY_VOLTAGE_NOMINAL = float(os.getenv("BATTERY_VOLTAGE_NOMINAL", "36.0"))
 BATTERY_MAX_POWER_W = float(os.getenv("BATTERY_MAX_POWER_W", "1000.0"))
 BATTERY_INITIAL_SOC = float(os.getenv("BATTERY_INITIAL_SOC", "85.0"))
-# Peak virtual renewable generation at 1,000 W/m² irradiance; no panels are assumed installed.
-BATTERY_SIMULATED_CHARGE_W = float(os.getenv("BATTERY_SIMULATED_CHARGE_W", "500.0"))
+# Peak virtual renewable generation at 1,000 W/m² irradiance (aligned with 200 Wp POC rating).
+BATTERY_SIMULATED_CHARGE_W = float(os.getenv("BATTERY_SIMULATED_CHARGE_W", "200.0"))
 
 # Optional Jackery telemetry through the third-party ``socketry`` client.
 # Keep simulation as the default until the operator explicitly enables it.
@@ -69,6 +69,12 @@ JACKERY_DEVICE_SN = os.getenv("JACKERY_DEVICE_SN", "")
 MQTT_TOPIC_BATTERY_STATUS = os.getenv("MQTT_TOPIC_BATTERY_STATUS", "h2s/site4/battery/status")
 # Local Mosquitto topic prefix where h2s_agent publishes battery commands (/charge, /discharge, /standby)
 MQTT_TOPIC_BATTERY_COMMANDS = os.getenv("MQTT_TOPIC_BATTERY_COMMANDS", "h2s/site4/commands")
+# Local Mosquitto topic where collector publishes verified command execution ACKs back to h2s_agent
+MQTT_TOPIC_BATTERY_COMMAND_ACK = os.getenv("MQTT_TOPIC_BATTERY_COMMAND_ACK", "h2s/site4/commands/ack")
+# Local Mosquitto retained topic where h2s_agent announces its Ed25519/ECDSA public key for H2S-COMMAND-V1 verification
+MQTT_TOPIC_AGENT_PUBKEY = os.getenv("MQTT_TOPIC_AGENT_PUBKEY", "h2s/site4/agent/pubkey")
+# Disable unsigned direct-to-agent-namespace MQTT packets by default (h2s_agent signs and publishes those)
+PUBLISH_LEGACY_AGENT_TOPICS = os.getenv("PUBLISH_LEGACY_AGENT_TOPICS", "false").lower() in ("true", "1", "yes")
 
 # Local Mosquitto topic for weather, in the H2S gateway format read by h2s_agent
 # (parsers.h2s_weather). The legacy per-sensor packets on the agent telemetry topic
@@ -159,15 +165,21 @@ PRODUCTION_POWER_FACTOR = float(os.getenv("PRODUCTION_POWER_FACTOR", "0.98"))
 PRODUCTION_MIN_OUTPUT_W = max(0.0, float(os.getenv("PRODUCTION_MIN_OUTPUT_W", "5")))
 
 _legacy_production_sources = {
-    29: {"name": "ROOFTOP PV (SIMULATED)", "type": "SOLAR", "surface_m2": 10.0, "efficiency": 0.22},
+    29: {
+        "name": "ROOFTOP PV (SIMULATED)",
+        "type": "SOLAR",
+        "surface_m2": 0.9091,
+        "efficiency": 0.22,
+        "rated_power_w": 200.0,
+    },
     30: {
         "name": "WIND TURBINE (SIMULATED)",
         "type": "WIND",
-        "rotor_diameter_m": 3.0,
+        "rotor_diameter_m": 1.2,
         "efficiency": 0.35,
         "cut_in_m_s": 3.0,
         "cut_out_m_s": 25.0,
-        "rated_power_w": 2000.0,
+        "rated_power_w": 200.0,
     },
 }
 
@@ -223,18 +235,19 @@ def _load_production_sources() -> dict[int, dict]:
                     sources[dev_id] = {
                         "name": f"ROOFTOP PV {dev_id} (SIMULATED)",
                         "type": "SOLAR",
-                        "surface_m2": float(src_meta.get("surface_m2") or 10.0),
+                        "surface_m2": float(src_meta.get("surface_m2") or 0.9091),
                         "efficiency": float(src_meta.get("rendement_pv") or PV_EFFICIENCY_DEFAULT),
+                        "rated_power_w": float(src_meta.get("puissance_nominale_w") or 200.0),
                     }
                 else:
                     sources[dev_id] = {
                         "name": f"WIND TURBINE {dev_id} (SIMULATED)",
                         "type": "WIND",
-                        "rotor_diameter_m": float(src_meta.get("diametre_rotor_m") or 3.0),
+                        "rotor_diameter_m": float(src_meta.get("diametre_rotor_m") or 1.2),
                         "efficiency": float(src_meta.get("rendement_eolien") or WIND_EFFICIENCY_DEFAULT),
                         "cut_in_m_s": float(src_meta.get("vent_demarrage_m_s") or 3.0),
                         "cut_out_m_s": float(src_meta.get("vent_arret_m_s") or 25.0),
-                        "rated_power_w": float(src_meta.get("puissance_nominale_w") or 2000.0),
+                        "rated_power_w": float(src_meta.get("puissance_nominale_w") or 200.0),
                     }
         except Exception:
             pass
@@ -258,6 +271,8 @@ def _load_production_sources() -> dict[int, dict]:
             raise ValueError(f"production source {key!r}: efficiency must be in (0, 1]")
         if source_type == "SOLAR":
             item["surface_m2"] = _positive(value.get("surface_m2"), "surface_m2", key)
+            rated = value.get("rated_power_w")
+            item["rated_power_w"] = _positive(rated, "rated_power_w", key) if rated is not None else None
         else:
             item["rotor_diameter_m"] = _positive(value.get("rotor_diameter_m"), "rotor_diameter_m", key)
             item["cut_in_m_s"] = max(0.0, float(value.get("cut_in_m_s", 0.0)))

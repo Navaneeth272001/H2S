@@ -64,16 +64,22 @@ def test_battery_simulation_dynamics():
     assert r_discharge.power_charge_w == 0.0
     assert r_discharge.action == "DISCHARGE"
     assert round(r_discharge.soc_pct, 1) == 76.0
-    assert r_discharge.voltage_v < 230.0  # Voltage droop under load
+    assert r_discharge.voltage_v < r_standby.voltage_v  # Voltage droop under load
     assert r_discharge.current_a > 1.5
 
-    # 3. CHARGE with simulated surplus
-    r_charge = mgr.update(active_load_w=0.0, action="CHARGE", dt_seconds=360.0)  # 6 min at 500W
-    # 500W * 0.1h = 50Wh -> 5% rise
-    assert r_charge.power_charge_w == 500.0
+    # 3. CHARGE with simulated surplus (200 W POC default)
+    r_charge = mgr.update(active_load_w=0.0, action="CHARGE", dt_seconds=360.0)  # 6 min at 200W
+    # 200W * 0.1h = 20Wh -> 2% rise on 1000Wh battery
+    assert r_charge.power_charge_w == 200.0
     assert r_charge.power_discharge_w == 0.0
     assert r_charge.action == "CHARGE"
-    assert round(r_charge.soc_pct, 1) == 81.0
+    assert r_charge.control_signal_active is True
+    assert round(r_charge.soc_pct, 1) == 78.0
+
+    # 4. Night condition (simulated_production_w=0.0) without explicit grid power does not invent charge
+    r_night = mgr.update(active_load_w=50.0, action="CHARGE", simulated_production_w=0.0, dt_seconds=360.0)
+    assert r_night.power_charge_w == 0.0
+    assert round(r_night.soc_pct, 1) == 78.0
 
 
 def test_battery_data_packet_format():
@@ -129,7 +135,7 @@ def test_h2s_agent_parser_compatibility():
     assert by_type["soc_pct"] == round(reading.soc_pct, 2)
     assert by_type["power_discharge_w"] == 180.0
     assert by_type["power_charge_w"] == 0.0
-    assert by_type["voltage_v"] > 220.0
+    assert by_type["voltage_v"] > 33.0
     assert by_type["temperature_c"] > 20.0
 
 

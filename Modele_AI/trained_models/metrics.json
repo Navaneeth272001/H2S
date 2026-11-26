@@ -2396,5 +2396,191 @@
         "n": 839
       }
     }
+  },
+  "consumption_24h": {
+    "targets": {
+      "energy_total_wh": {
+        "test": {
+          "r2": 0.23475451277291381,
+          "rmse": 40.915253021689836,
+          "mae": 28.188400594338624,
+          "wape_pct": 99.1014836344236,
+          "nmae_pct": 99.1014836344236,
+          "n": 65
+        },
+        "valid": {
+          "r2": 0.037244300223700955,
+          "rmse": 57.69506244559868,
+          "mae": 41.60002634396228,
+          "wape_pct": 103.05606833034803,
+          "nmae_pct": 103.05606833034804,
+          "n": 2439
+        },
+        "degraded": {
+          "r2": 0.1852379773455668,
+          "rmse": 42.21825137702594,
+          "mae": 26.7692006650252,
+          "wape_pct": 94.11202642495437,
+          "nmae_pct": 94.11202642495438,
+          "n": 65
+        },
+        "params": {
+          "learning_rate": 0.05,
+          "num_leaves": 31,
+          "max_depth": 8,
+          "min_child_samples": 50,
+          "colsample_bytree": 0.8,
+          "reg_alpha": 0.1,
+          "reg_lambda": 1.0,
+          "min_split_gain": 0.0,
+          "n_estimators": 50
+        },
+        "best_iter_valid": 9,
+        "train_seconds": 1.0,
+        "importance": [
+          {
+            "feature": "tgt_hour_sin",
+            "gain_pct": 13.01
+          },
+          {
+            "feature": "profile_7d",
+            "gain_pct": 10.58
+          },
+          {
+            "feature": "temperature_now",
+            "gain_pct": 7.28
+          },
+          {
+            "feature": "p_mean_360m",
+            "gain_pct": 5.5
+          },
+          {
+            "feature": "p_mean_720m",
+            "gain_pct": 5.16
+          },
+          {
+            "feature": "dev_Ecran_ontime_24h",
+            "gain_pct": 4.9
+          },
+          {
+            "feature": "e_target_lag48h",
+            "gain_pct": 4.54
+          },
+          {
+            "feature": "e_last_24h",
+            "gain_pct": 4.35
+          },
+          {
+            "feature": "tgt_dow_sin",
+            "gain_pct": 3.94
+          },
+          {
+            "feature": "tgt_doy_sin",
+            "gain_pct": 3.78
+          },
+          {
+            "feature": "dev_Lampe Cuisine_ontime_24h",
+            "gain_pct": 2.81
+          },
+          {
+            "feature": "dev_PC Portable_since_change_m",
+            "gain_pct": 2.23
+          },
+          {
+            "feature": "e_target_lag168h",
+            "gain_pct": 2.14
+          },
+          {
+            "feature": "dev_Lampe Chambre_ontime_24h",
+            "gain_pct": 2.07
+          },
+          {
+            "feature": "dev_Telephone / Tablette_since_change_m",
+            "gain_pct": 1.97
+          }
+        ],
+        "confidence": {
+          "mean_confidence": 6.4572617243740735,
+          "High": {
+            "share_pct": 0.0,
+            "mae": null,
+            "nmae_pct": null
+          },
+          "Medium": {
+            "share_pct": 0.0,
+            "mae": null,
+            "nmae_pct": null
+          },
+          "Low": {
+            "share_pct": 100.0,
+            "mae": 28.188400594338624,
+            "nmae_pct": 99.1014836344236
+          }
+        },
+        "model_confidence_pct": 0.8985163655763961,
+        "peaks": {
+          "threshold": 114.81166666666667,
+          "n_true_peaks": 5,
+          "n_pred_peaks": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0
+        },
+        "latency": {
+          "single_ms": 0.6206879997989745,
+          "batch24_ms": 0.6475210002463427
+        },
+        "target_stats": {
+          "mean": 34.519492853531744,
+          "std": 49.92211459853188,
+          "min": 0.0,
+          "max": 231.31083333333333
+        }
+      }
+    },
+    "horizon_h": 24,
+    "family": "consumption",
+    "n_features": 71,
+    "n_train": 16661,
+    "n_valid": 2439,
+    "n_test": 65,
+    "test_period": [
+      "2026-02-01 13:00:00",
+      "2026-02-04 09:00:00"
+    ],
+    "naive_test": {
+      "persistence_last60": {
+        "r2": -0.5565895893279194,
+        "rmse": 58.35417230110098,
+        "mae": 35.55055128205128,
+        "wape_pct": 124.984472399634,
+        "nmae_pct": 124.98447239963399,
+        "n": 65
+      },
+      "persistence_power15": {
+        "r2": -0.8246019408975296,
+        "rmse": 63.178443020712116,
+        "mae": 38.54069230769232,
+        "wape_pct": 135.4968606752816,
+        "nmae_pct": 135.4968606752816,
+        "n": 65
+      },
+      "seasonal_naive_24h": {
+        "r2": -0.5565895893279194,
+        "rmse": 58.35417230110098,
+        "mae": 35.55055128205128,
+        "wape_pct": 124.984472399634,
+        "nmae_pct": 124.98447239963399,
+        "n": 65
+      }
+    },
+    "test_all_minute_origins": {
+      "r2": 0.22571857365970482,
+      "rmse": 41.45098277071296,
+      "mae": 29.31698249253261,
+      "wape_pct": 102.72902795380203,
+      "nmae_pct": 102.72902795380203,
+      "n": 3879
+    }
   }
 }

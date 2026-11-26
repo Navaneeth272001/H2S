@@ -60,6 +60,12 @@ class ShellySimulee:
                     )
                 elif self.path.startswith("/settings/sta"):
                     self._send({"enabled": True, "ssid": "recette"})
+                elif self.path.startswith("/rpc/Switch.GetStatus"):
+                    self._send({"id": 0, "output": getattr(sim, "switch_on", True), "apower": 42.5})
+                elif self.path.startswith("/relay/"):
+                    on = "turn=on" in self.path
+                    sim.switch_on = on
+                    self._send({"ison": on, "power": 42.5 if on else 0.0})
                 else:
                     self.send_error(404)
 
@@ -68,6 +74,10 @@ class ShellySimulee:
                 sim.calls.append(("POST", self.path, body))
                 if self.path == "/rpc/WiFi.SetConfig":
                     self._send({"restart_required": True})
+                elif self.path == "/rpc/Switch.Set":
+                    parsed = json.loads(body.decode("utf-8"))
+                    sim.switch_on = bool(parsed.get("on", False))
+                    self._send({"was_on": not sim.switch_on})
                 else:
                     self.send_error(404)
 
@@ -501,3 +511,24 @@ def test_commands_stale_ne_juge_quapres_le_delai_de_grace():
     assert commands.commands_stale(T0 - dt.timedelta(seconds=seuil), T0, since_start_s=10_000) is False
     # … un relevé trop ancien non.
     assert commands.commands_stale(T0 - dt.timedelta(seconds=seuil + 1), T0, since_start_s=10_000) is True
+
+
+def test_relay_set_commande_et_relit_etat_prise(shelly, identity, cloud_keys, tmp_path):
+    """Commande RELAY_SET du tableau de bord : bascule le relais Shelly et vérifie l'état relu."""
+    canal = Canal()
+    dc = commands.DeviceCommands(
+        canal,
+        lambda: identity,
+        commands.CommandKey.load_or_create(tmp_path / "c.pem"),
+        commands.Executor(http_port=shelly.port, allow=boucle_locale, timeout_s=2),
+        FixedClock(T0).now,
+        None,
+        inline=True,
+    )
+    canal.pending = [ordre(cloud_keys, "RELAY_SET", {"ip": "127.0.0.1"}, {"on": True, "switch_id": 0})]
+    assert dc.poll() == 1
+    body = canal.results[0][1]
+    assert body["status"] == "SUCCEEDED"
+    assert body["result"]["applied"] is True
+    assert body["result"]["actual_on"] is True
+    assert body["result"]["apower_w"] == 42.5

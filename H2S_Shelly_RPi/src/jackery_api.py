@@ -9,7 +9,7 @@ import logging
 import re
 from typing import Any
 
-from .config import JACKERY_DEVICE_SN, JACKERY_EMAIL, JACKERY_PASSWORD
+from .config import BATTERY_VOLTAGE_NOMINAL, JACKERY_DEVICE_SN, JACKERY_EMAIL, JACKERY_PASSWORD
 
 logger = logging.getLogger("jackery_api")
 
@@ -47,8 +47,6 @@ class JackeryClient:
     async def _connect(self):
         if not self.email or not self.password:
             raise RuntimeError("Set JACKERY_EMAIL and JACKERY_PASSWORD in the collector .env")
-        if not self.device_sn:
-            raise RuntimeError("Set JACKERY_DEVICE_SN to the station serial number")
 
         try:
             from socketry import Client
@@ -57,12 +55,25 @@ class JackeryClient:
 
         client = await Client.login(self.email, self.password)
         devices = await client.fetch_devices()
-        matched = next((d for d in devices if str(d.get("devSn", "")) == self.device_sn), None)
-        if matched is None:
-            available = ", ".join(str(d.get("devSn", "?")) for d in devices) or "none"
-            raise RuntimeError(
-                f"Jackery serial {self.device_sn!r} was not found in this account (devices: {available})"
-            )
+        if not devices:
+            raise RuntimeError("No Jackery devices found in this account yet (pair the station in the Jackery app)")
+
+        target_sn = (self.device_sn or "").strip()
+        if not target_sn or target_sn.lower() == "auto":
+            matched = devices[0]
+            target_sn = str(matched.get("devSn", ""))
+            if not target_sn:
+                raise RuntimeError("Jackery account returned a device without a serial number (devSn)")
+            self.device_sn = target_sn
+            logger.info("Auto-selected Jackery device %s (%s)", self.device_sn, matched.get("devName", "unknown model"))
+        else:
+            matched = next((d for d in devices if str(d.get("devSn", "")) == target_sn), None)
+            if matched is None:
+                available = ", ".join(str(d.get("devSn", "?")) for d in devices) or "none"
+                raise RuntimeError(
+                    f"Jackery serial {target_sn!r} was not found in this account (devices: {available})"
+                )
+
         self._client = client
         self._device = client.device(self.device_sn)
         logger.info("Connected to Jackery device %s (%s)", self.device_sn, matched.get("devName", "unknown model"))
@@ -76,19 +87,26 @@ class JackeryClient:
         # Keep these values strict: a failed/missing reading must not be sent as
         # a fabricated simulated value under a physical telemetry stream.
         properties = {}
-        for name in ("battery", "input-power", "output-power", "ac-voltage", "battery-temp"):
-            try:
-                setting, value = await self._device.get_property(name)
-            except (KeyError, ValueError) as exc:
-                raise RuntimeError(f"Jackery did not provide required property {name!r}: {exc}") from exc
-            properties[name] = _number(value, name, setting)
+        try:
+            for name in ("battery", "input-power", "output-power", "ac-voltage", "battery-temp"):
+                try:
+                    setting, value = await self._device.get_property(name)
+                except (KeyError, ValueError) as exc:
+                    raise RuntimeError(f"Jackery did not provide required property {name!r}: {exc}") from exc
+                properties[name] = _number(value, name, setting)
+        except Exception:
+            # Force a fresh login/device lookup on the next poll if connection or session dropped.
+            self._device = None
+            self._client = None
+            raise
 
         soc = properties["battery"]
         voltage = properties["ac-voltage"]
         if not 0 <= soc <= 100:
             raise ValueError(f"Jackery SoC is outside 0–100%: {soc}")
         if voltage <= 0:
-            raise ValueError(f"Jackery inverter voltage is unavailable: {voltage}")
+            # When the AC output inverter is switched off, Jackery reports 0V on ac-voltage.
+            voltage = BATTERY_VOLTAGE_NOMINAL if BATTERY_VOLTAGE_NOMINAL > 0 else 230.0
 
         charge_w = max(0.0, properties["input-power"])
         discharge_w = max(0.0, properties["output-power"])

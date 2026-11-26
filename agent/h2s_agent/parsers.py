@@ -42,6 +42,7 @@ class Reading:
     value: float
     at: dt.datetime
     quality: str = "OK"
+    is_simulated: bool = False
 
     @property
     def device_key(self) -> str:
@@ -104,6 +105,7 @@ def _readings(
     values: dict[str, float | None],
     at: dt.datetime,
     quality: str,
+    is_simulated: bool = False,
 ) -> list[Reading]:
     out = []
     for key, v in values.items():
@@ -112,7 +114,7 @@ def _readings(
         lo, hi, _ = RANGES[key]
         if not lo <= v <= hi:
             raise ParseError(f"{key} hors plage physique ({v})")
-        out.append(Reading(source, ref, key, v, at, quality))
+        out.append(Reading(source, ref, key, v, at, quality, bool(is_simulated)))
     if not out:
         raise ParseError("aucune grandeur reconnue")
     return out
@@ -182,6 +184,9 @@ def h2s_device(device_id: int, payload: bytes, received: dt.datetime, clock_sync
     directement (``modbus``, ``tic``, E172)."""
     data = _json(payload)
     at, quality = _when(data.get("timestamp"), received, clock_synced)
+    is_sim = bool(data.get("is_simulated", False))
+    if is_sim:
+        quality = "ESTIMATED"
     values = {
         k: _number(data, k)
         for k in (
@@ -193,13 +198,16 @@ def h2s_device(device_id: int, payload: bytes, received: dt.datetime, clock_sync
             "power_factor",
         )
     }
-    return _readings("device", device_id, values, at, quality)
+    return _readings("device", device_id, values, at, quality, is_simulated=is_sim)
 
 
 def h2s_battery(stock_id: int, payload: bytes, received: dt.datetime, clock_synced: bool = True) -> list[Reading]:
     """État batterie au format H2S (``/battery/status``) : soc, puissances de charge et décharge, tension, température."""
     data = _json(payload)
     at, quality = _when(data.get("timestamp"), received, clock_synced)
+    is_sim = bool(data.get("is_simulated", False))
+    if is_sim:
+        quality = "ESTIMATED"
     values = {
         "soc_pct": _number(data, "soc_pct") if "soc_pct" in data else _number(data, "soc"),
         "power_charge_w": _number(data, "power_charge_w") if "power_charge_w" in data else (_number(data, "charge_power_w") if "charge_power_w" in data else _number(data, "power_charge")),
@@ -208,12 +216,15 @@ def h2s_battery(stock_id: int, payload: bytes, received: dt.datetime, clock_sync
         "current_a": _number(data, "current_a") if "current_a" in data else _number(data, "current"),
         "temperature_c": _number(data, "temperature_c") if "temperature_c" in data else _number(data, "temperature"),
     }
-    return _readings("battery", stock_id, values, at, quality)
+    return _readings("battery", stock_id, values, at, quality, is_simulated=is_sim)
 
 
 def h2s_weather(payload: bytes, received: dt.datetime, clock_synced: bool = True) -> list[Reading]:
     data = _json(payload)
     at, quality = _when(data.get("timestamp"), received, clock_synced)
+    is_sim = bool(data.get("is_simulated", False))
+    if is_sim:
+        quality = "ESTIMATED"
     values = {
         k: _number(data, k)
         for k in (
@@ -224,4 +235,4 @@ def h2s_weather(payload: bytes, received: dt.datetime, clock_synced: bool = True
             "rain_mm",
         )
     }
-    return _readings("weather", None, values, at, quality)
+    return _readings("weather", None, values, at, quality, is_simulated=is_sim)

@@ -132,6 +132,7 @@ class Order:
     origin: str
     valid_from: dt.datetime
     expires_at: dt.datetime
+    traceability: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -211,8 +212,8 @@ class DecisionManager:
             with self._db.tx() as cur:
                 cur.execute(
                     "INSERT INTO decision_cache (site_id, decision_id, stock_id, action, power_w, duration_s, priority, origin, valid_from,"
-                    " received_at, expires_at, payload, signature, key_id, target_devices) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,"
-                    " %s, %s, %s, %s) ON CONFLICT (decision_id) DO NOTHING",
+                    " received_at, expires_at, payload, signature, key_id, target_devices, traceability) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,"
+                    " %s, %s, %s, %s, %s) ON CONFLICT (decision_id) DO NOTHING",
                     (
                         str(ident.site_id),
                         order.decision_id,
@@ -229,6 +230,7 @@ class DecisionManager:
                         item["signature"],
                         item.get("key_id"),
                         json.dumps({"stock_id": order.stock_id}),
+                        json.dumps(order.traceability) if order.traceability else None,
                     ),
                 )
                 if cur.rowcount == 1:
@@ -261,6 +263,8 @@ class DecisionManager:
             raise ValueError("validité incohérente")
         if valid_from > now + dt.timedelta(minutes=5):
             raise ValueError("ordre daté dans le futur")
+        raw_trace = item.get("traceability") if isinstance(item.get("traceability"), dict) else p.get("traceability")
+        traceability = dict(raw_trace) if isinstance(raw_trace, dict) else None
         return Order(
             str(uuid.UUID(p["decision_id"])),
             ident.site_id,
@@ -272,6 +276,7 @@ class DecisionManager:
             str(p.get("origin", "AUTO")),
             valid_from,
             expires,
+            traceability,
         )
 
     # ------------------------------------------------------------------ état local d'une batterie
@@ -334,7 +339,7 @@ class DecisionManager:
         """L'ordre le plus récent de la batterie s'il court encore ; échu, aucun : un ordre plus ancien ne revient pas (audit B18-10)."""
         with self._db.tx() as cur:
             cur.execute(
-                "SELECT decision_id, site_id, stock_id, action, power_w, duration_s, priority, origin, valid_from, expires_at FROM decision_cache"
+                "SELECT decision_id, site_id, stock_id, action, power_w, duration_s, priority, origin, valid_from, expires_at, traceability FROM decision_cache"
                 " WHERE stock_id = %s AND coalesce(valid_from, received_at) <= %s"
                 " ORDER BY coalesce(valid_from, received_at) DESC, cache_id DESC LIMIT 1",
                 (stock_id, now),
@@ -342,6 +347,12 @@ class DecisionManager:
             r = cur.fetchone()
         if r is None or r["expires_at"] <= now:
             return None
+        trace = r.get("traceability")
+        if isinstance(trace, str):
+            try:
+                trace = json.loads(trace)
+            except Exception:
+                trace = None
         return Order(
             r["decision_id"],
             int(r["site_id"]),
@@ -353,6 +364,7 @@ class DecisionManager:
             r["origin"] or "AUTO",
             r["valid_from"],
             r["expires_at"],
+            trace if isinstance(trace, dict) else None,
         )
 
     def cache_trusted(self, now: dt.datetime) -> bool:
@@ -482,7 +494,7 @@ class DecisionManager:
             )
         th = local_policy.thresholds(policy, t.soc_min, t.soc_max)
         reserved = capacity_reserved(policy, now, clock_trusted)
-        action, power = local_policy.decide(
+        action, power, rule_code = local_policy.decide_with_trace(
             soc,
             production - consumption,
             consumption,
@@ -492,9 +504,16 @@ class DecisionManager:
             price,
             reserved,
         )
+        local_trace = {
+            "rule_triggered": rule_code,
+            "predicted_production_w": round(production, 2),
+            "predicted_consumption_w": round(consumption, 2),
+            "predicted_surplus_w": round(production - consumption, 2),
+            "spot_price_eur_kwh": price,
+        }
         if action == rules.STANDBY:
             if active:
-                return self._command(stock, None, "LOCAL_AUTO", rules.STANDBY, 0.0, 0, 2, soc, now)
+                return self._command(stock, None, "LOCAL_AUTO", rules.STANDBY, 0.0, 0, 2, soc, now, traceability=local_trace)
             return None
         if (
             active
@@ -517,7 +536,7 @@ class DecisionManager:
         if not verdict.valid:
             if verdict.rule == "SEC1":
                 # Charge pendant une décharge (ou l'inverse) : arrêt d'abord ; la nouvelle action suit après le délai SEC6.
-                return self._command(stock, None, "LOCAL_AUTO", rules.STANDBY, 0.0, 0, 2, soc, now)
+                return self._command(stock, None, "LOCAL_AUTO", rules.STANDBY, 0.0, 0, 2, soc, now, traceability=local_trace)
             if verdict.rule != "SEC6":
                 self._record(
                     stock,
@@ -531,6 +550,7 @@ class DecisionManager:
                     verdict.message,
                     None,
                     now,
+                    traceability=local_trace,
                 )
             return None
         return self._command(
@@ -543,6 +563,7 @@ class DecisionManager:
             2,
             soc,
             now,
+            traceability=local_trace,
         )
 
     def store_policy(self, policy: dict | None, prices: list | None, now: dt.datetime) -> None:
@@ -743,6 +764,7 @@ class DecisionManager:
                 verdict.message,
                 None,
                 now,
+                traceability=order.traceability,
             )
             self._alert(
                 "DECISION_REJECTED_LOCALLY",
@@ -761,6 +783,7 @@ class DecisionManager:
             order.priority,
             soc,
             now,
+            traceability=order.traceability,
         )
         self.last_execute_ms = int((time.monotonic() - started) * 1000)
         return status
@@ -852,22 +875,22 @@ class DecisionManager:
         priority: int,
         soc: float | None,
         now: dt.datetime,
+        traceability: dict | None = None,
     ) -> str:
         prefix = self._prefix(stock_id)
         command_id = f"CMD-{now.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
-        payload = json.dumps(
-            self.sign(
-                {
-                    "command_id": command_id,
-                    "action": action,
-                    "power_w": round(power_w, 2),
-                    "duration_s": duration_s,
-                    "priority": priority,
-                    "timestamp": now.isoformat().replace("+00:00", "Z"),
-                    "source": source,
-                }
-            )
-        )
+        cmd_body = {
+            "command_id": command_id,
+            "action": action,
+            "power_w": round(power_w, 2),
+            "duration_s": duration_s,
+            "priority": priority,
+            "timestamp": now.isoformat().replace("+00:00", "Z"),
+            "source": source,
+        }
+        if decision_ref is not None:
+            cmd_body["decision_id"] = decision_ref
+        payload = json.dumps(self.sign(cmd_body))
         topic = f"{prefix}/{action.lower()}" if prefix else None
         ok = bool(topic) and self._publisher.publish(topic, payload, 1)
         status = "EXECUTED" if ok else "FAILED"
@@ -895,11 +918,12 @@ class DecisionManager:
             now,
             duration_s,
             closes,
+            traceability=traceability,
         )
         with self._db.tx() as cur:
             cur.execute(
                 "INSERT INTO local_commands (decision_id, site_id, target_device, action, power_w, duration_s, priority, status, mqtt_topic,"
-                " mqtt_payload, sent_at, executed_at, error_message) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                " mqtt_payload, sent_at, executed_at, error_message, command_ref, transmission_status) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
                 (
                     decision_row,
                     self._site(),
@@ -914,9 +938,100 @@ class DecisionManager:
                     now,
                     now if ok else None,
                     error,
+                    command_id,
+                    "SENT" if ok else "FAILED",
                 ),
             )
         return status
+
+    def acknowledge_command(self, raw_payload: bytes | dict) -> bool:
+        """Traite l'accusé matériel publié par H2S_Shelly_RPi sur h2s/site4/commands/ack (Point 1).
+
+        Met à jour ``local_commands`` et ``local_decisions`` avec ``transmission_status``, ``transmission_verified`` et
+        les détails de bascule des relais Shelly, puis pousse un ``DECISION_REPORT`` enrichi vers le cloud.
+        """
+        try:
+            data = json.loads(raw_payload) if isinstance(raw_payload, (bytes, str)) else dict(raw_payload)
+        except Exception:
+            return False
+        if not isinstance(data, dict):
+            return False
+        command_id = data.get("command_id") or data.get("correlation_id")
+        if not command_id:
+            return False
+        now = self._now()
+        transmission_status = str(data.get("transmission_status") or "TRANSMITTED_VERIFIED")
+        verified = transmission_status in ("TRANSMITTED_VERIFIED", "TRANSMITTED_SIMULATED", "VERIFIED", "SIMULATED")
+        details_json = json.dumps(data)
+        with self._db.tx() as cur:
+            cur.execute(
+                "UPDATE local_commands SET transmission_status = %s, acknowledged_at = %s, verification_details = %s::jsonb"
+                " WHERE command_ref = %s",
+                (transmission_status, now, details_json, str(command_id)),
+            )
+            cur.execute(
+                "UPDATE local_decisions SET transmission_verified = %s, verification_details = %s::jsonb"
+                " WHERE command_id = %s"
+                " RETURNING decision_ref, stock_id, action, power_w, source, execution_status, soc_before, duration_s, rule_triggered, prediction_id, expected_soc_pct",
+                (verified, details_json, str(command_id)),
+            )
+            row = cur.fetchone()
+        if row is None:
+            return False
+        report = {
+            "decision_id": row["decision_ref"],
+            "command_id": str(command_id),
+            "stock_id": row["stock_id"],
+            "action": row["action"],
+            "power_w": round(float(row["power_w"] or 0.0), 2),
+            "source": row["source"],
+            "execution_status": row["execution_status"] if verified else "FAILED",
+            "transmission_status": transmission_status,
+            "transmission_verified": verified,
+            "soc_before": row["soc_before"],
+            "duration_s": row["duration_s"],
+            "verification": data,
+        }
+        if row.get("rule_triggered") or row.get("prediction_id"):
+            report["traceability"] = {
+                "prediction_id": row.get("prediction_id"),
+                "rule_triggered": row.get("rule_triggered"),
+                "expected_soc_pct": row.get("expected_soc_pct"),
+            }
+        self._buffer.push("DECISION_REPORT", report, now, now)
+        return True
+
+    def control_state(self, stock_id: int) -> dict | None:
+        """État courant de transmission du signal de pilotage de la batterie pour l'instantané temps réel (Point 1 & Point 3)."""
+        with self._db.tx() as cur:
+            cur.execute(
+                "SELECT d.decision_ref, d.action, d.power_w, d.source, d.execution_status, d.command_id, d.executed_at,"
+                " d.transmission_verified, d.prediction_id, d.rule_triggered, d.expected_soc_pct,"
+                " c.transmission_status, c.acknowledged_at"
+                " FROM local_decisions d LEFT JOIN local_commands c ON c.decision_id = d.decision_id"
+                " WHERE d.stock_id = %s ORDER BY d.decision_id DESC LIMIT 1",
+                (stock_id,),
+            )
+            r = cur.fetchone()
+        if r is None:
+            return None
+        return {
+            "stock_id": stock_id,
+            "active_action": r["action"],
+            "control_signal_active": r["action"] != rules.STANDBY and r["execution_status"] == "EXECUTED",
+            "power_w": round(float(r["power_w"] or 0.0), 2),
+            "source": r["source"],
+            "decision_id": r["decision_ref"],
+            "command_id": r["command_id"],
+            "execution_status": r["execution_status"],
+            "transmission_status": r["transmission_status"] or ("SENT" if r["execution_status"] == "EXECUTED" else r["execution_status"]),
+            "transmission_verified": bool(r["transmission_verified"]),
+            "prediction_id": r["prediction_id"],
+            "rule_triggered": r["rule_triggered"],
+            "expected_soc_pct": r["expected_soc_pct"],
+            "executed_at": r["executed_at"].isoformat().replace("+00:00", "Z") if r["executed_at"] else None,
+            "acknowledged_at": r["acknowledged_at"].isoformat().replace("+00:00", "Z") if r["acknowledged_at"] else None,
+        }
 
     def sign(self, command: dict) -> dict:
         """Commande signée pour la passerelle (§4.3.5, E183) ; sans clé (bancs de test), la commande part telle quelle."""
@@ -994,12 +1109,18 @@ class DecisionManager:
         now: dt.datetime,
         duration_s: int | None = None,
         closes: dict | None = None,
+        traceability: dict | None = None,
     ) -> int:
+        prediction_id = (traceability or {}).get("prediction_id")
+        rule_triggered = (traceability or {}).get("rule_triggered") or rule
+        expected_soc = (traceability or {}).get("twin_expected_soc_pct")
+        if expected_soc is None:
+            expected_soc = (traceability or {}).get("expected_soc_pct")
         with self._db.tx() as cur:
             cur.execute(
                 "INSERT INTO local_decisions (site_id, action, power_w, soc_before, source, execution_status, rejection_reason, command_id,"
-                " executed_at, decision_ref, stock_id, rejection_rule, created_at, duration_s)"
-                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING decision_id",
+                " executed_at, decision_ref, stock_id, rejection_rule, created_at, duration_s, prediction_id, rule_triggered, expected_soc_pct)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING decision_id",
                 (
                     self._site(),
                     action,
@@ -1015,6 +1136,9 @@ class DecisionManager:
                     rule,
                     now,
                     duration_s,
+                    str(prediction_id) if prediction_id is not None else None,
+                    str(rule_triggered) if rule_triggered is not None else None,
+                    float(expected_soc) if expected_soc is not None else None,
                 ),
             )
             row_id = int(cur.fetchone()["decision_id"])
@@ -1031,6 +1155,10 @@ class DecisionManager:
             # C5 : sans la durée appliquée, le cloud ne peut pas valoriser une décision prise en local (§5.4).
             "duration_s": duration_s,
         }
+        if command_id is not None:
+            report["command_id"] = command_id
+        if traceability:
+            report["traceability"] = traceability
         if closes is not None:
             report["closes"] = closes
         self._buffer.push("DECISION_REPORT", report, now, now)

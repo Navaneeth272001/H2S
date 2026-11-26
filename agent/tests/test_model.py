@@ -293,6 +293,17 @@ class TestParsers:
         assert {x.device_key for x in w} == {"weather"}
         d = parsers.h2s_device(7, b'{"power_w": 1500, "energy_wh": 125}', T0)
         assert {x.data_type for x in d} == {"power_w", "energy_wh"} and d[0].device_key == "device:7"
+        assert d[0].is_simulated is False
+
+    def test_provenance_simulee_conservee_et_qualite_estimee(self):
+        """I1 : un relevé marqué is_simulated=true conserve son indicateur et passe en qualité ESTIMATED."""
+        ts = T0.isoformat().replace("+00:00", "Z")
+        d_sim = parsers.h2s_device(29, json.dumps({"timestamp": ts, "power_w": 180.0, "energy_wh": 3.0, "is_simulated": True}).encode(), T0)
+        assert all(r.is_simulated is True and r.quality == "ESTIMATED" for r in d_sim)
+        b_sim = parsers.h2s_battery(1, json.dumps({"timestamp": ts, "soc_pct": 80.0, "power_charge_w": 100.0, "is_simulated": True}).encode(), T0)
+        assert all(r.is_simulated is True and r.quality == "ESTIMATED" for r in b_sim)
+        b_real = parsers.h2s_battery(1, json.dumps({"timestamp": ts, "soc_pct": 80.0, "power_charge_w": 100.0, "is_simulated": False}).encode(), T0)
+        assert all(r.is_simulated is False and r.quality == "OK" for r in b_real)
 
 
 class TestCrypto:

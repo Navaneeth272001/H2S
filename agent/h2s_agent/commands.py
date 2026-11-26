@@ -43,7 +43,7 @@ from .crypto import b64url, b64url_decode, verify_signed_payload
 
 LOG = logging.getLogger("h2s_agent.commands")
 
-TYPES = ("PING", "SCAN", "WIFI_CONFIG")
+TYPES = ("PING", "SCAN", "WIFI_CONFIG", "RELAY_SET")
 SECRET_ALG = "X25519-HKDF-SHA256+A256GCM"
 SECRET_INFO = b"H2S-COMMAND-SECRET-V1"
 SCAN_WORKERS = 16
@@ -414,6 +414,39 @@ class Executor:
             raise CommandRefused("la prise a refusé la configuration Wi-Fi (/settings/sta)")
         return {"applied": True, "gen": shelly["gen"], "restart_required": False}
 
+    def relay_set(self, raw_ip: str, on: bool, switch_id: int = 0) -> dict:
+        """Commande de relais Shelly : RPC Gen2/Gen3 ``Switch.Set`` ou Gen1 ``/relay/{id}?turn=on|off``, avec relecture d'état."""
+        ip = str(self._address(raw_ip))
+        shelly = self._shelly(ip, self._timeout)
+        if shelly is None:
+            raise CommandRefused("aucune prise Shelly ne répond à cette adresse")
+        base = f"http://{self._host(ip)}:{self._http}"
+        target_on = bool(on)
+        sid = int(switch_id)
+        if shelly["gen"] >= 2:
+            body = json.dumps({"id": sid, "on": target_on}).encode()
+            out = self._json(base + "/rpc/Switch.Set", self._timeout, body)
+            if out is None:
+                raise CommandRefused("la prise a refusé la commande de relais (RPC Switch.Set)")
+            status = self._json(f"{base}/rpc/Switch.GetStatus?id={sid}", self._timeout) or {}
+            actual_on = bool(status.get("output", target_on))
+            apower = status.get("apower")
+        else:
+            turn = "on" if target_on else "off"
+            out = self._json(f"{base}/relay/{sid}?turn={turn}", self._timeout)
+            if out is None:
+                raise CommandRefused(f"la prise a refusé la commande de relais (/relay/{sid})")
+            actual_on = bool(out.get("ison", target_on))
+            apower = out.get("power")
+        return {
+            "applied": actual_on == target_on,
+            "gen": shelly["gen"],
+            "switch_id": sid,
+            "requested_on": target_on,
+            "actual_on": actual_on,
+            "apower_w": round(float(apower), 2) if isinstance(apower, (int, float)) else None,
+        }
+
 
 # ---------------------------------------------------------------------------------------------------- canal et orchestration
 
@@ -567,6 +600,14 @@ class DeviceCommands:
                 result = self._executor.ping(str(target.get("ip")), target.get("device_type"))
             elif c["command"] == "SCAN":
                 result = self._executor.scan(str(params.get("subnet") or local_subnet()))
+            elif c["command"] == "RELAY_SET":
+                if "on" not in params:
+                    raise CommandRefused("paramètre 'on' (booléen) attendu pour RELAY_SET")
+                result = self._executor.relay_set(
+                    str(target.get("ip")),
+                    bool(params["on"]),
+                    int(params.get("switch_id", 0)),
+                )
             else:
                 secret = c.get("secret")
                 if not isinstance(secret, dict):
