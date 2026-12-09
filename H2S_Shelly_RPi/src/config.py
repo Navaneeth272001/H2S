@@ -55,6 +55,8 @@ BATTERY_NOMINAL_CAPACITY_WH = float(os.getenv("BATTERY_NOMINAL_CAPACITY_WH", "10
 BATTERY_VOLTAGE_NOMINAL = float(os.getenv("BATTERY_VOLTAGE_NOMINAL", "36.0"))
 BATTERY_MAX_POWER_W = float(os.getenv("BATTERY_MAX_POWER_W", "1000.0"))
 BATTERY_INITIAL_SOC = float(os.getenv("BATTERY_INITIAL_SOC", "85.0"))
+# When true, ignore the last persisted battery_minute.soc_pct on startup and reset to BATTERY_INITIAL_SOC.
+BATTERY_FORCE_INITIAL_SOC = os.getenv("BATTERY_FORCE_INITIAL_SOC", "false").lower() in ("true", "1", "yes")
 # Peak virtual renewable generation at 1,000 W/m² irradiance (aligned with 200 Wp POC rating).
 BATTERY_SIMULATED_CHARGE_W = float(os.getenv("BATTERY_SIMULATED_CHARGE_W", "200.0"))
 

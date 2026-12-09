@@ -12,7 +12,7 @@ from sqlalchemy import select, func
 from src.config import (
     SHELLY_DEVICES, POLL_INTERVAL, MINUTES_PER_HOUR, TIMEZONE, MAX_ERRORS, HEARTBEAT_INTERVAL,
     BATTERY_ENABLED, BATTERY_STOCK_ID, BATTERY_NAME, SHELLY_PRIORITY_IDS,
-    BATTERY_SOURCE, BATTERY_SIMULATED_CHARGE_W,
+    BATTERY_SOURCE, BATTERY_SIMULATED_CHARGE_W, BATTERY_FORCE_INITIAL_SOC,
     PRODUCTION_SOURCES, PRODUCTION_ENABLED
 )
 from src.database import (
@@ -325,15 +325,21 @@ async def main():
 
     async with AsyncSessionLocal() as db_session:
         if BATTERY_ENABLED and BATTERY_SOURCE in ("simulation", "auto"):
-            # Resume the digital twin's last battery SoC across collector restarts.
-            last_soc = await db_session.scalar(
-                select(BatteryMinute.soc_pct)
-                .order_by(BatteryMinute.timestamp.desc())
-                .limit(1)
-            )
-            if last_soc is not None:
-                battery_mgr.soc_pct = max(5.0, min(100.0, float(last_soc)))
-                logger.info("Resumed simulated battery SoC at %.2f%%", battery_mgr.soc_pct)
+            if BATTERY_FORCE_INITIAL_SOC:
+                logger.info(
+                    "BATTERY_FORCE_INITIAL_SOC=true; starting simulated battery SoC at %.2f%%",
+                    battery_mgr.soc_pct,
+                )
+            else:
+                # Resume the digital twin's last battery SoC across collector restarts.
+                last_soc = await db_session.scalar(
+                    select(BatteryMinute.soc_pct)
+                    .order_by(BatteryMinute.timestamp.desc())
+                    .limit(1)
+                )
+                if last_soc is not None:
+                    battery_mgr.soc_pct = max(5.0, min(100.0, float(last_soc)))
+                    logger.info("Resumed simulated battery SoC at %.2f%%", battery_mgr.soc_pct)
 
         if production_sim.enabled:
             rows = (

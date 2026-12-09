@@ -702,6 +702,14 @@ def inspect_raspberry_pi_live_db(config_path: str) -> dict:
     db.close()
     return {
         "config_path": config_path,
+        "batteries": [
+            {
+                "stock_id": b.stock_id,
+                "status_topic": b.status_topic,
+                "command_prefix": b.command_prefix,
+            }
+            for b in conf.batteries
+        ],
         "recent_decisions": recent_decisions,
         "recent_commands": recent_commands,
         "recent_production_aggregates": recent_production,

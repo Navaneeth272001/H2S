@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""On-demand simulated SoC scenario replayer for H2S testing.
+
+Publishes battery status payloads in the exact H2S gateway JSON format consumed
+by ``h2s_agent`` (``parsers.h2s_battery``) on ``h2s/site4/battery/status``.
+
+Pause ``main_collector.py`` (or set ``BATTERY_ENABLED=false``) while replaying
+so the collector's 60 s loop does not interleave conflicting SoC values.
+
+Examples:
+    # Single-shot SoC injection
+    python3 H2S_Shelly_RPi/tools/replay_soc.py --soc 18.0 --power-discharge 150
+
+    # Inline SoC sequence (one step every 5 seconds)
+    python3 H2S_Shelly_RPi/tools/replay_soc.py --sequence 90,70,45,18,12 --interval 5
+
+    # Replay a JSON or CSV scenario file
+    python3 H2S_Shelly_RPi/tools/replay_soc.py --file scenario.json --interval 2
+
+    # Dry-run without connecting to MQTT
+    python3 H2S_Shelly_RPi/tools/replay_soc.py --sequence 80,20 --dry-run
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+# Load H2S_Shelly_RPi/.env defaults when available
+_RPI_DIR = Path(__file__).resolve().parents[1]
+if str(_RPI_DIR) not in sys.path:
+    sys.path.insert(0, str(_RPI_DIR))
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(_RPI_DIR / ".env")
+except Exception:
+    pass
+
+
+def build_battery_payload(
+    soc_pct: float,
+    *,
+    stock_id: int = 1,
+    power_charge_w: float = 0.0,
+    power_discharge_w: float = 0.0,
+    voltage_v: float | None = None,
+    current_a: float | None = None,
+    temperature_c: float | None = None,
+    action: str | None = None,
+    timestamp: str | None = None,
+    voltage_nominal: float = 36.0,
+    max_power_w: float = 1000.0,
+) -> dict[str, Any]:
+    """Build a valid H2S battery status payload matching ``parsers.h2s_battery``."""
+    soc = max(0.0, min(100.0, float(soc_pct)))
+    p_chg = max(0.0, float(power_charge_w))
+    p_dis = max(0.0, float(power_discharge_w))
+
+    if action is None:
+        if p_chg > 0 and p_chg >= p_dis:
+            action = "CHARGE"
+        elif p_dis > 0:
+            action = "DISCHARGE"
+        else:
+            action = "STANDBY"
+    else:
+        action = str(action).upper().strip()
+
+    if voltage_v is None:
+        soc_ratio = soc / 100.0
+        ocv = (voltage_nominal - 3.0) + (soc_ratio * 5.6)
+        droop = (p_dis / max(1.0, max_power_w)) * 0.8
+        boost = (p_chg / max(1.0, max_power_w)) * 0.8
+        voltage_v = ocv - droop + boost
+
+    active_power = max(p_chg, p_dis)
+    if current_a is None:
+        current_a = active_power / max(1.0, float(voltage_v))
+    if temperature_c is None:
+        temperature_c = 21.5 + (active_power / max(1.0, max_power_w)) * 7.5
+
+    ts = timestamp or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "timestamp": ts,
+        "stock_id": int(stock_id),
+        "soc_pct": round(soc, 2),
+        "power_charge_w": round(p_chg, 1),
+        "power_discharge_w": round(p_dis, 1),
+        "voltage_v": round(float(voltage_v), 1),
+        "current_a": round(float(current_a), 3),
+        "temperature_c": round(float(temperature_c), 1),
+        "is_simulated": True,
+        "action": action,
+    }
+
+
+def _optional_float(row: dict[str, Any], key: str) -> float | None:
+    val = row.get(key)
+    if val is None or str(val).strip() == "":
+        return None
+    return float(val)
+
+
+def load_scenario_file(path: Path) -> list[dict[str, Any]]:
+    """Load scenario steps from a JSON array or CSV file."""
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and "steps" in data:
+            data = data["steps"]
+        if not isinstance(data, list) or not data:
+            raise ValueError("JSON scenario must be a non-empty list of step objects (or {'steps': [...]})")
+        return [dict(item) for item in data]
+
+    if suffix == ".csv":
+        with path.open(encoding="utf-8", newline="") as fh:
+            reader = csv.DictReader(fh)
+            steps = [dict(row) for row in reader if any(str(v or "").strip() for v in row.values())]
+        if not steps:
+            raise ValueError("CSV scenario file has no data rows")
+        return steps
+
+    raise ValueError(f"Unsupported scenario file extension {suffix!r}; use .json or .csv")
+
+
+def steps_from_args(args: argparse.Namespace) -> list[dict[str, Any]]:
+    if args.file:
+        return load_scenario_file(Path(args.file))
+    if args.sequence:
+        values = [float(x.strip()) for x in args.sequence.split(",") if x.strip()]
+        if not values:
+            raise ValueError("--sequence must contain at least one numeric SoC value")
+        return [
+            {
+                "soc_pct": v,
+                "power_charge_w": args.power_charge,
+                "power_discharge_w": args.power_discharge,
+                "action": args.action,
+            }
+            for v in values
+        ]
+    if args.soc is not None:
+        return [
+            {
+                "soc_pct": args.soc,
+                "power_charge_w": args.power_charge,
+                "power_discharge_w": args.power_discharge,
+                "action": args.action,
+            }
+        ]
+    raise ValueError("Specify one of --soc, --sequence, or --file")
+
+
+def publish_steps(
+    steps: list[dict[str, Any]],
+    *,
+    topic: str,
+    stock_id: int,
+    host: str,
+    port: int,
+    username: str | None,
+    password: str | None,
+    interval_s: float,
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Build and publish all scenario steps; returns the list of payloads sent."""
+    client = None
+    if not dry_run:
+        import paho.mqtt.client as mqtt
+
+        client = mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2,
+            client_id=f"h2s-soc-replay-{os.getpid()}",
+            protocol=mqtt.MQTTv5,
+        )
+        if username:
+            client.username_pw_set(username, password)
+        client.connect(host, port, keepalive=30)
+        client.loop_start()
+
+    published: list[dict[str, Any]] = []
+    try:
+        for idx, step in enumerate(steps):
+            soc_raw = step.get("soc_pct") if step.get("soc_pct") is not None else step.get("soc")
+            if soc_raw is None or str(soc_raw).strip() == "":
+                raise ValueError(f"Scenario step {idx} is missing soc_pct")
+            payload = build_battery_payload(
+                soc_pct=float(soc_raw),
+                stock_id=int(step.get("stock_id") or stock_id),
+                power_charge_w=float(_optional_float(step, "power_charge_w") or 0.0),
+                power_discharge_w=float(_optional_float(step, "power_discharge_w") or 0.0),
+                voltage_v=_optional_float(step, "voltage_v"),
+                current_a=_optional_float(step, "current_a"),
+                temperature_c=_optional_float(step, "temperature_c"),
+                action=step.get("action") or None,
+                timestamp=step.get("timestamp") or None,
+            )
+            encoded = json.dumps(payload)
+            if dry_run:
+                print(f"[DRY-RUN {idx + 1}/{len(steps)}] {topic} -> {encoded}")
+            else:
+                assert client is not None
+                info = client.publish(topic, encoded, qos=1)
+                info.wait_for_publish(timeout=5)
+                print(f"[{idx + 1}/{len(steps)}] Published to {topic}: soc_pct={payload['soc_pct']}% action={payload['action']}")
+            published.append(payload)
+
+            delay = _optional_float(step, "wait_s")
+            wait_s = interval_s if delay is None else max(0.0, delay)
+            if idx + 1 < len(steps) and wait_s > 0:
+                time.sleep(wait_s)
+    finally:
+        if client is not None:
+            client.loop_stop()
+            client.disconnect()
+
+    return published
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--soc", type=float, help="Single SoC percentage to inject (0..100)")
+    source.add_argument("--sequence", help="Comma-separated SoC values to replay, e.g. 90,60,30,15")
+    source.add_argument("--file", help="Path to a .json or .csv scenario file")
+
+    parser.add_argument("--power-charge", type=float, default=0.0, help="Charge power in W (for --soc/--sequence)")
+    parser.add_argument("--power-discharge", type=float, default=0.0, help="Discharge power in W (for --soc/--sequence)")
+    parser.add_argument("--action", choices=("CHARGE", "DISCHARGE", "STANDBY"), default=None, help="Explicit battery action")
+    parser.add_argument("--interval", type=float, default=2.0, help="Seconds between scenario steps (default: 2.0)")
+
+    parser.add_argument("--stock-id", type=int, default=int(os.getenv("BATTERY_STOCK_ID", "1")))
+    parser.add_argument("--topic", default=os.getenv("MQTT_TOPIC_BATTERY_STATUS", "h2s/site4/battery/status"))
+    parser.add_argument("--host", default=os.getenv("MQTT_BROKER_HOST", "127.0.0.1"))
+    parser.add_argument("--port", type=int, default=int(os.getenv("MQTT_BROKER_PORT", "1883")))
+    parser.add_argument("--username", default=os.getenv("MQTT_USER", "h2s-agent"))
+    parser.add_argument("--password", default=os.getenv("MQTT_PASSWORD", ""))
+    parser.add_argument("--dry-run", action="store_true", help="Print payloads without connecting to MQTT")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    steps = steps_from_args(args)
+    publish_steps(
+        steps,
+        topic=args.topic,
+        stock_id=args.stock_id,
+        host=args.host,
+        port=args.port,
+        username=args.username or None,
+        password=args.password or None,
+        interval_s=max(0.0, args.interval),
+        dry_run=args.dry_run,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

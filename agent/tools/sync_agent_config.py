@@ -23,6 +23,8 @@ from pathlib import Path
 DEFAULT_CONSUMPTION_IDS = (8, 9, 10, 11, 12, 13, 14, 15)
 DEFAULT_PRODUCTION_IDS = (29, 30)
 STALE_PRODUCTION_IDS = (20, 21)
+DEFAULT_BATTERY_STATUS_TOPIC = "h2s/site4/battery/status"
+DEFAULT_BATTERY_COMMAND_PREFIX = "h2s/site4/commands"
 DEFAULT_SOURCES = [
     {
         "source_id": 29,
@@ -119,8 +121,28 @@ def update_agent_json(config_path: Path) -> dict:
         raw["batteries"] = [
             {
                 "stock_id": 1,
-                "status_topic": "h2s/site4/battery/status",
-                "command_prefix": "h2s/site4/commands",
+                "status_topic": DEFAULT_BATTERY_STATUS_TOPIC,
+                "command_prefix": DEFAULT_BATTERY_COMMAND_PREFIX,
+            }
+        ]
+    else:
+        repaired_batteries = []
+        for entry in raw["batteries"]:
+            if not isinstance(entry, dict):
+                continue
+            item = dict(entry)
+            if item.get("stock_id") is None:
+                item["stock_id"] = 1
+            if not str(item.get("status_topic") or "").strip():
+                item["status_topic"] = DEFAULT_BATTERY_STATUS_TOPIC
+            if not str(item.get("command_prefix") or "").strip():
+                item["command_prefix"] = DEFAULT_BATTERY_COMMAND_PREFIX
+            repaired_batteries.append(item)
+        raw["batteries"] = repaired_batteries or [
+            {
+                "stock_id": 1,
+                "status_topic": DEFAULT_BATTERY_STATUS_TOPIC,
+                "command_prefix": DEFAULT_BATTERY_COMMAND_PREFIX,
             }
         ]
 
@@ -156,9 +178,17 @@ def main() -> int:
     updated = update_agent_json(path)
     prod = [d["device_id"] for d in updated.get("devices", []) if d.get("role") == "PRODUCTION"]
     cons = [d["device_id"] for d in updated.get("devices", []) if d.get("role") == "CONSUMPTION"]
+    batteries_summary = [
+        {
+            "stock_id": b.get("stock_id"),
+            "status_topic": b.get("status_topic"),
+            "command_prefix": b.get("command_prefix"),
+        }
+        for b in updated.get("batteries", [])
+    ]
     print(
         f"Updated {path}: consumption={cons}, production={prod}, "
-        f"batteries={[b['stock_id'] for b in updated.get('batteries', [])]}, "
+        f"batteries={batteries_summary}, "
         f"weather_topic={updated.get('weather_topic')}"
     )
     return 0
