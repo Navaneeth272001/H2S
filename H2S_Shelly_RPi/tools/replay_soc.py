@@ -1,24 +1,25 @@
 #!/usr/bin/env python3
 """On-demand simulated SoC scenario replayer for H2S testing.
 
-Publishes battery status payloads in the exact H2S gateway JSON format consumed
-by ``h2s_agent`` (``parsers.h2s_battery``) on ``h2s/site4/battery/status``.
-
-Pause ``main_collector.py`` (or set ``BATTERY_ENABLED=false``) while replaying
-so the collector's 60 s loop does not interleave conflicting SoC values.
+Supports two modes:
+- ``override`` (default): publishes to ``h2s/site4/battery/soc_override`` so
+  ``h2s-collector.service`` applies the injected SoC immediately and holds it
+  without needing to pause the collector.
+- ``direct``: publishes H2S gateway JSON directly to ``h2s/site4/battery/status``
+  (for standalone agent testing when the collector is stopped).
 
 Examples:
-    # Single-shot SoC injection
+    # Live SoC injection without pausing h2s-collector.service
     python3 H2S_Shelly_RPi/tools/replay_soc.py --soc 18.0 --power-discharge 150
 
-    # Inline SoC sequence (one step every 5 seconds)
+    # Live SoC sequence (one step every 5 seconds, held for 120 s each)
     python3 H2S_Shelly_RPi/tools/replay_soc.py --sequence 90,70,45,18,12 --interval 5
 
     # Replay a JSON or CSV scenario file
     python3 H2S_Shelly_RPi/tools/replay_soc.py --file scenario.json --interval 2
 
-    # Dry-run without connecting to MQTT
-    python3 H2S_Shelly_RPi/tools/replay_soc.py --sequence 80,20 --dry-run
+    # Release override hold and resume normal physics
+    python3 H2S_Shelly_RPi/tools/replay_soc.py --clear
 """
 
 from __future__ import annotations
@@ -133,6 +134,8 @@ def load_scenario_file(path: Path) -> list[dict[str, Any]]:
 
 
 def steps_from_args(args: argparse.Namespace) -> list[dict[str, Any]]:
+    if getattr(args, "clear", False):
+        return [{"clear": True}]
     if args.file:
         return load_scenario_file(Path(args.file))
     if args.sequence:
@@ -170,6 +173,8 @@ def publish_steps(
     username: str | None,
     password: str | None,
     interval_s: float,
+    mode: str = "override",
+    hold_s: float = 120.0,
     dry_run: bool = False,
 ) -> list[dict[str, Any]]:
     """Build and publish all scenario steps; returns the list of payloads sent."""
@@ -190,20 +195,26 @@ def publish_steps(
     published: list[dict[str, Any]] = []
     try:
         for idx, step in enumerate(steps):
-            soc_raw = step.get("soc_pct") if step.get("soc_pct") is not None else step.get("soc")
-            if soc_raw is None or str(soc_raw).strip() == "":
-                raise ValueError(f"Scenario step {idx} is missing soc_pct")
-            payload = build_battery_payload(
-                soc_pct=float(soc_raw),
-                stock_id=int(step.get("stock_id") or stock_id),
-                power_charge_w=float(_optional_float(step, "power_charge_w") or 0.0),
-                power_discharge_w=float(_optional_float(step, "power_discharge_w") or 0.0),
-                voltage_v=_optional_float(step, "voltage_v"),
-                current_a=_optional_float(step, "current_a"),
-                temperature_c=_optional_float(step, "temperature_c"),
-                action=step.get("action") or None,
-                timestamp=step.get("timestamp") or None,
-            )
+            if step.get("clear"):
+                payload: dict[str, Any] = {"clear": True}
+            else:
+                soc_raw = step.get("soc_pct") if step.get("soc_pct") is not None else step.get("soc")
+                if soc_raw is None or str(soc_raw).strip() == "":
+                    raise ValueError(f"Scenario step {idx} is missing soc_pct")
+                payload = build_battery_payload(
+                    soc_pct=float(soc_raw),
+                    stock_id=int(step.get("stock_id") or stock_id),
+                    power_charge_w=float(_optional_float(step, "power_charge_w") or 0.0),
+                    power_discharge_w=float(_optional_float(step, "power_discharge_w") or 0.0),
+                    voltage_v=_optional_float(step, "voltage_v"),
+                    current_a=_optional_float(step, "current_a"),
+                    temperature_c=_optional_float(step, "temperature_c"),
+                    action=step.get("action") or None,
+                    timestamp=step.get("timestamp") or None,
+                )
+                if mode == "override":
+                    step_hold = _optional_float(step, "hold_s")
+                    payload["hold_s"] = hold_s if step_hold is None else max(0.0, step_hold)
             encoded = json.dumps(payload)
             if dry_run:
                 print(f"[DRY-RUN {idx + 1}/{len(steps)}] {topic} -> {encoded}")
@@ -211,7 +222,10 @@ def publish_steps(
                 assert client is not None
                 info = client.publish(topic, encoded, qos=1)
                 info.wait_for_publish(timeout=5)
-                print(f"[{idx + 1}/{len(steps)}] Published to {topic}: soc_pct={payload['soc_pct']}% action={payload['action']}")
+                if payload.get("clear"):
+                    print(f"[{idx + 1}/{len(steps)}] Published clear to {topic}")
+                else:
+                    print(f"[{idx + 1}/{len(steps)}] Published to {topic}: soc_pct={payload['soc_pct']}% action={payload['action']}")
             published.append(payload)
 
             delay = _optional_float(step, "wait_s")
@@ -232,14 +246,22 @@ def build_parser() -> argparse.ArgumentParser:
     source.add_argument("--soc", type=float, help="Single SoC percentage to inject (0..100)")
     source.add_argument("--sequence", help="Comma-separated SoC values to replay, e.g. 90,60,30,15")
     source.add_argument("--file", help="Path to a .json or .csv scenario file")
+    source.add_argument("--clear", action="store_true", help="Clear active SoC override hold and resume normal physics")
 
+    parser.add_argument(
+        "--mode",
+        choices=("override", "direct"),
+        default="override",
+        help="override = live collector override topic (no pause needed); direct = battery/status topic",
+    )
+    parser.add_argument("--hold-s", type=float, default=120.0, help="Seconds to hold injected SoC in override mode (default: 120)")
     parser.add_argument("--power-charge", type=float, default=0.0, help="Charge power in W (for --soc/--sequence)")
     parser.add_argument("--power-discharge", type=float, default=0.0, help="Discharge power in W (for --soc/--sequence)")
     parser.add_argument("--action", choices=("CHARGE", "DISCHARGE", "STANDBY"), default=None, help="Explicit battery action")
     parser.add_argument("--interval", type=float, default=2.0, help="Seconds between scenario steps (default: 2.0)")
 
     parser.add_argument("--stock-id", type=int, default=int(os.getenv("BATTERY_STOCK_ID", "1")))
-    parser.add_argument("--topic", default=os.getenv("MQTT_TOPIC_BATTERY_STATUS", "h2s/site4/battery/status"))
+    parser.add_argument("--topic", default=None, help="Override target MQTT topic")
     parser.add_argument("--host", default=os.getenv("MQTT_BROKER_HOST", "127.0.0.1"))
     parser.add_argument("--port", type=int, default=int(os.getenv("MQTT_BROKER_PORT", "1883")))
     parser.add_argument("--username", default=os.getenv("MQTT_USER", "h2s-agent"))
@@ -252,15 +274,22 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     steps = steps_from_args(args)
+    default_topic = (
+        os.getenv("MQTT_TOPIC_BATTERY_SOC_OVERRIDE", "h2s/site4/battery/soc_override")
+        if args.mode == "override"
+        else os.getenv("MQTT_TOPIC_BATTERY_STATUS", "h2s/site4/battery/status")
+    )
     publish_steps(
         steps,
-        topic=args.topic,
+        topic=args.topic or default_topic,
         stock_id=args.stock_id,
         host=args.host,
         port=args.port,
         username=args.username or None,
         password=args.password or None,
         interval_s=max(0.0, args.interval),
+        mode=args.mode,
+        hold_s=max(0.0, args.hold_s),
         dry_run=args.dry_run,
     )
     return 0

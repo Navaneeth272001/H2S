@@ -147,6 +147,10 @@ class BatteryManager:
         self.last_decision_id: Optional[str] = None
         self.last_command_at: Optional[datetime] = None
         self.command_source: Optional[str] = None
+        self._soc_override_pct: Optional[float] = None
+        self._soc_override_until: Optional[datetime] = None
+        self._soc_override_charge_w: Optional[float] = None
+        self._soc_override_discharge_w: Optional[float] = None
         self._physical_driver = None
         if BATTERY_SOURCE in ("socketry", "auto"):
             from .jackery_api import JackeryClient
@@ -188,6 +192,53 @@ class BatteryManager:
         else:
             logger.warning(f"Unknown battery action {action}, keeping {self.current_action}")
 
+    def set_soc_override(
+        self,
+        soc_pct: float,
+        *,
+        hold_s: float | None = 120.0,
+        action: Optional[str] = None,
+        power_charge_w: Optional[float] = None,
+        power_discharge_w: Optional[float] = None,
+        now: Optional[datetime] = None,
+    ) -> float:
+        """Inject a simulated SoC value on demand (simulation mode only).
+
+        When ``hold_s`` is positive, the collector holds the injected SoC until
+        ``now + hold_s`` (preventing the 60 s physics loop from overwriting it
+        during scenario replay). When ``hold_s`` is ``0``, SoC is jumped once
+        and normal physics continues from that point.
+        """
+        from datetime import timedelta
+
+        clamped = max(0.0, min(100.0, float(soc_pct)))
+        self.soc_pct = clamped
+        ts = now or datetime.now(timezone.utc)
+        if action:
+            norm = str(action).upper().strip()
+            if norm in ("CHARGE", "DISCHARGE", "STANDBY"):
+                self.current_action = norm
+        if hold_s is not None and float(hold_s) > 0:
+            self._soc_override_pct = clamped
+            self._soc_override_until = ts + timedelta(seconds=float(hold_s))
+            self._soc_override_charge_w = float(power_charge_w) if power_charge_w is not None else None
+            self._soc_override_discharge_w = float(power_discharge_w) if power_discharge_w is not None else None
+        else:
+            self._soc_override_pct = None
+            self._soc_override_until = None
+            self._soc_override_charge_w = None
+            self._soc_override_discharge_w = None
+        logger.info("Simulated battery SoC overridden to %.2f%% (hold_s=%s)", clamped, hold_s)
+        return clamped
+
+    def clear_soc_override(self) -> None:
+        """Release any active simulated SoC hold and resume normal physics."""
+        self._soc_override_pct = None
+        self._soc_override_until = None
+        self._soc_override_charge_w = None
+        self._soc_override_discharge_w = None
+        logger.info("Cleared simulated battery SoC override; resuming normal dynamics")
+
     def update(
         self,
         active_load_w: float = 0.0,
@@ -209,6 +260,40 @@ class BatteryManager:
             self.set_action(action)
 
         ts = timestamp or datetime.now(timezone.utc)
+
+        # Active scenario-replay override hold: keep the injected SoC steady until expiry
+        if self._soc_override_pct is not None and self._soc_override_until is not None:
+            now_cmp = ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+            if now_cmp <= self._soc_override_until:
+                self.soc_pct = self._soc_override_pct
+                p_charge = max(0.0, float(self._soc_override_charge_w or 0.0))
+                p_discharge = max(0.0, float(self._soc_override_discharge_w or 0.0))
+                soc_ratio = max(0.0, min(1.0, self.soc_pct / 100.0))
+                ocv = (self.voltage_nominal - 3.0) + (soc_ratio * 5.6)
+                droop = (p_discharge / max(1.0, self.max_power_w)) * 0.8
+                boost = (p_charge / max(1.0, self.max_power_w)) * 0.8
+                voltage = ocv - droop + boost
+                active_power = max(p_charge, p_discharge)
+                current = active_power / max(1.0, voltage)
+                temperature = 21.5 + (active_power / max(1.0, self.max_power_w)) * 7.5
+                return BatteryReading(
+                    timestamp=ts,
+                    stock_id=self.stock_id,
+                    name=self.name,
+                    soc_pct=self.soc_pct,
+                    power_charge_w=p_charge,
+                    power_discharge_w=p_discharge,
+                    voltage_v=voltage,
+                    current_a=current,
+                    temperature_c=temperature,
+                    is_simulated=True,
+                    action=self.current_action,
+                    control_signal_active=self._explicit_action is not None,
+                    last_command_id=self.last_command_id,
+                    last_decision_id=self.last_decision_id,
+                    command_source=self.command_source,
+                )
+            self.clear_soc_override()
 
         # Phase 1 digital twin: simulated generation and measured Shelly load
         # form an estimated site balance.

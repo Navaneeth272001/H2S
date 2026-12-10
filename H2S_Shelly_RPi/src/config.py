@@ -69,6 +69,8 @@ JACKERY_DEVICE_SN = os.getenv("JACKERY_DEVICE_SN", "")
 
 # Local Mosquitto topic for battery status (consumed by h2s_agent)
 MQTT_TOPIC_BATTERY_STATUS = os.getenv("MQTT_TOPIC_BATTERY_STATUS", "h2s/site4/battery/status")
+# Local Mosquitto topic for live simulated SoC injection/replay without pausing the collector (simulation mode only)
+MQTT_TOPIC_BATTERY_SOC_OVERRIDE = os.getenv("MQTT_TOPIC_BATTERY_SOC_OVERRIDE", "h2s/site4/battery/soc_override")
 # Local Mosquitto topic prefix where h2s_agent publishes battery commands (/charge, /discharge, /standby)
 MQTT_TOPIC_BATTERY_COMMANDS = os.getenv("MQTT_TOPIC_BATTERY_COMMANDS", "h2s/site4/commands")
 # Local Mosquitto topic where collector publishes verified command execution ACKs back to h2s_agent

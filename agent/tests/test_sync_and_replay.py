@@ -133,3 +133,24 @@ def test_replay_soc_csv_and_sequence(tmp_path: Path) -> None:
 
     rc = replay_soc.main(["--sequence", "85,40,15", "--interval", "0", "--dry-run"])
     assert rc == 0
+    assert replay_soc.main(["--clear", "--dry-run"]) == 0
+
+
+def test_battery_manager_live_soc_override_hold_and_clear() -> None:
+    from src.battery import BatteryManager
+
+    t0 = dt.datetime(2026, 12, 10, 10, 0, tzinfo=dt.timezone.utc)
+    bm = BatteryManager(initial_soc=85.0, capacity_wh=1000.0)
+    bm.set_soc_override(22.5, hold_s=120.0, action="DISCHARGE", power_discharge_w=180.0, now=t0)
+
+    # During hold window, physics loop keeps injected SoC steady
+    r1 = bm.update(active_load_w=400.0, dt_seconds=60.0, timestamp=t0 + dt.timedelta(seconds=60))
+    assert r1.soc_pct == 22.5
+    assert r1.power_discharge_w == 180.0
+    assert r1.is_simulated is True
+
+    # After clear, normal physics resumes from 22.5%
+    bm.clear_soc_override()
+    r2 = bm.update(active_load_w=400.0, action="DISCHARGE", dt_seconds=360.0, timestamp=t0 + dt.timedelta(seconds=420))
+    assert r2.soc_pct < 22.5
+

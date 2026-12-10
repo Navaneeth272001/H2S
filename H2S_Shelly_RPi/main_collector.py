@@ -33,7 +33,7 @@ from src.mqtt_publisher import (
     publish_battery_minute, publish_battery_status_h2s, publish_decision_report,
     publish_command_ack, verify_agent_command_signature,
     publish_device_status_h2s,
-    set_ordres_callback, get_mqtt_client, disconnect_mqtt
+    set_ordres_callback, set_soc_override_callback, get_mqtt_client, disconnect_mqtt
 )
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -293,12 +293,54 @@ async def _execute_and_report_decision(
         logger.error(f"Error executing battery decision {action}: {e}")
 
 
+def _handle_soc_override(data: dict):
+    """Callback for live simulated SoC injection on MQTT_TOPIC_BATTERY_SOC_OVERRIDE."""
+    if BATTERY_SOURCE != "simulation":
+        logger.warning("Ignoring SoC override because BATTERY_SOURCE=%s (not simulation)", BATTERY_SOURCE)
+        return
+    battery_mgr = get_battery_manager()
+    if data.get("clear"):
+        battery_mgr.clear_soc_override()
+        return
+    soc_raw = data.get("soc_pct") if data.get("soc_pct") is not None else data.get("soc")
+    if soc_raw is None:
+        logger.warning("Ignoring SoC override payload without soc_pct: %s", data)
+        return
+    hold_s = data.get("hold_s", 120.0)
+    battery_mgr.set_soc_override(
+        float(soc_raw),
+        hold_s=float(hold_s) if hold_s is not None else 120.0,
+        action=data.get("action"),
+        power_charge_w=float(data["power_charge_w"]) if data.get("power_charge_w") is not None else None,
+        power_discharge_w=float(data["power_discharge_w"]) if data.get("power_discharge_w") is not None else None,
+    )
+    now_utc = datetime.now(timezone.utc)
+    reading = battery_mgr.update(dt_seconds=0.0, timestamp=now_utc)
+    publish_battery_status_h2s(
+        stock_id=reading.stock_id,
+        soc_pct=reading.soc_pct,
+        power_charge_w=reading.power_charge_w,
+        power_discharge_w=reading.power_discharge_w,
+        voltage_v=reading.voltage_v,
+        current_a=reading.current_a,
+        temperature_c=reading.temperature_c,
+        timestamp=now_utc,
+        action=reading.action,
+        is_simulated=True,
+        control_signal_active=reading.control_signal_active,
+        last_command_id=reading.last_command_id,
+        last_decision_id=reading.last_decision_id,
+        command_source=reading.command_source,
+    )
+
+
 async def main():
     logger.info("Starting H2S Shelly & Weather Collector...")
     await init_db()
 
     # Initialise MQTT connection and subscribe to orders
     set_ordres_callback(_handle_ordre)
+    set_soc_override_callback(_handle_soc_override)
     get_mqtt_client()
 
     error_counts = {dev_id: 0 for dev_id in SHELLY_DEVICES}
