@@ -1,0 +1,8 @@
+[Unit]
+Description=H2S edge updater (signed pull deployment)
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/h2s-edge/updater.sh

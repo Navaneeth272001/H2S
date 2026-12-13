@@ -1,0 +1,9 @@
+[Unit]
+Description=H2S edge updater schedule
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target

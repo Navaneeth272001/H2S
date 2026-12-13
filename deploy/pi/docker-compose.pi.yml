@@ -1,0 +1,17 @@
+# docker-compose for the edge Pi — pulled images only, never built on target.
+# The updater rewrites image references to pinned digests; do not edit tags by hand.
+services:
+  collector:
+    image: ${H2S_COLLECTOR_IMAGE:?pinned digest required in /etc/h2s-edge/image.env — mutable tags are never run}
+    container_name: h2s-collector
+    restart: unless-stopped
+    env_file:
+      - /etc/h2s-edge/collector.env
+    volumes:
+      - collector-data:/app/data
+    # Host network: the actuator must reach the Shelly relays on the LAN
+    # (192.168.1.x) and the local mosquitto broker.
+    network_mode: host
+
+volumes:
+  collector-data:

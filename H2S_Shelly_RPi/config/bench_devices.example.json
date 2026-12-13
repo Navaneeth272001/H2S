@@ -1,0 +1,11 @@
+{
+  "_comment": "Bench pilot apartment inventory — deployment data, not code. Copy content into SHELLY_DEVICES_JSON env var (or your provisioning). Never hardcode per-site inventories in the repository: every client site has its own devices, IPs and roles.",
+  "8":  {"name": "LIVING ROOM LAMP", "ip": "192.168.1.8", "role": "non_critical"},
+  "9":  {"name": "LIVING ROOM - TV", "ip": "192.168.1.10", "role": "priority"},
+  "10": {"name": "KITCHEN - COFFEE MACHINE", "ip": "192.168.1.103", "role": "non_critical"},
+  "11": {"name": "KITCHEN - LAMP", "ip": "192.168.1.130", "role": "non_critical"},
+  "12": {"name": "BED ROOM - LAMP", "ip": "192.168.1.157", "role": "non_critical"},
+  "13": {"name": "BED ROOM - PC SCREEN", "ip": "192.168.1.197", "role": "priority"},
+  "14": {"name": "BED ROOM - COMPUTER", "ip": "192.168.1.176", "role": "priority"},
+  "15": {"name": "BED ROOM - MOBILE PHONE/TABLET CHARGER", "ip": "192.168.1.128", "role": "priority"}
+}
