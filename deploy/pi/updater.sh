@@ -11,6 +11,7 @@
 # The signature covers the image digest: a mutable tag cannot be abused to
 # serve unsigned content, because verification happens on the resolved digest.
 set -euo pipefail
+export HOME="${HOME:-/root}"
 
 REGISTRY="registry.h2splug.com/h2s"
 IMAGE="h2s-collector"
