@@ -154,3 +154,168 @@ def test_battery_manager_live_soc_override_hold_and_clear() -> None:
     r2 = bm.update(active_load_w=400.0, action="DISCHARGE", dt_seconds=360.0, timestamp=t0 + dt.timedelta(seconds=420))
     assert r2.soc_pct < 22.5
 
+
+def test_battery_manager_update_async_holds_soc_override_with_physical_driver(monkeypatch) -> None:
+    import asyncio
+    import pytest
+    import src.battery as battery_mod
+
+    monkeypatch.setattr(battery_mod, "BATTERY_SOURCE", "socketry")
+
+    class FakeJackeryDriver:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def read_battery(self) -> dict[str, float]:
+            self.calls += 1
+            return {
+                "soc_pct": 14.0,
+                "power_charge_w": 0.0,
+                "power_discharge_w": 0.0,
+                "voltage_v": 230.0,
+                "current_a": 0.0,
+                "temperature_c": 22.0,
+            }
+
+    t0 = dt.datetime(2026, 12, 13, 10, 0, tzinfo=dt.timezone.utc)
+    bm = battery_mod.BatteryManager(
+        stock_id=3,
+        initial_soc=50.0,
+        capacity_wh=1000.0,
+        voltage_nominal=36.0,
+        max_power_w=1000.0,
+    )
+    fake_driver = FakeJackeryDriver()
+    bm._physical_driver = fake_driver
+
+    # Baseline physical read before override
+    r0 = asyncio.run(bm.update_async(timestamp=t0))
+    assert r0 is not None
+    assert r0.stock_id == 3
+    assert r0.soc_pct == 14.0
+    assert r0.is_simulated is False
+    assert fake_driver.calls == 1
+
+    # Inject live SoC override during physical bench testing
+    bm.set_soc_override(75.0, hold_s=120.0, action="DISCHARGE", power_discharge_w=250.0, now=t0)
+    r_imm = bm.build_override_reading(timestamp=t0)
+    assert r_imm.stock_id == 3
+    assert r_imm.soc_pct == 75.0
+    assert r_imm.power_discharge_w == 250.0
+    assert r_imm.action == "DISCHARGE"
+    assert r_imm.is_simulated is True
+    # Hand-derived: OCV = (36 - 3) + 0.75 * 5.6 = 37.2 V; droop = (250 / 1000) * 0.8 = 0.2 V -> 37.0 V
+    assert round(r_imm.voltage_v, 1) == 37.0
+
+    # 60s later, update_async must hold the override and NOT overwrite with physical 14%
+    r_held = asyncio.run(bm.update_async(timestamp=t0 + dt.timedelta(seconds=60)))
+    assert r_held is not None
+    assert r_held.soc_pct == 75.0
+    assert r_held.is_simulated is True
+    assert fake_driver.calls == 1
+
+    # Clearing override immediately restores physical Jackery reads (and fail-closed sync update())
+    bm.clear_soc_override()
+    r_resumed = asyncio.run(bm.update_async(timestamp=t0 + dt.timedelta(seconds=65)))
+    assert r_resumed is not None
+    assert r_resumed.soc_pct == 14.0
+    assert r_resumed.is_simulated is False
+    assert fake_driver.calls == 2
+
+    with pytest.raises(RuntimeError):
+        bm.update(timestamp=t0 + dt.timedelta(seconds=70))
+
+
+def test_replay_soc_loads_collector_env_file(tmp_path: Path, monkeypatch) -> None:
+    env_file = tmp_path / "collector.env"
+    env_file.write_text(
+        "BATTERY_STOCK_ID=3\n"
+        "MQTT_USER=h2s-edge-local\n"
+        "MQTT_PASSWORD=local-secret\n"
+        "MQTT_TOPIC_BATTERY_SOC_OVERRIDE=h2s/site4/battery/soc_override\n",
+        encoding="utf-8",
+    )
+    for key in ("BATTERY_STOCK_ID", "MQTT_USER", "MQTT_PASSWORD", "MQTT_TOPIC_BATTERY_SOC_OVERRIDE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("H2S_COLLECTOR_ENV", str(env_file))
+
+    replay_soc.load_collector_env()
+    parser = replay_soc.build_parser()
+    args = parser.parse_args(["--soc", "65.0", "--dry-run"])
+    assert args.stock_id == 3
+    assert args.username == "h2s-edge-local"
+    assert args.password == "local-secret"
+
+
+def test_sync_agent_config_supports_battery_stock_id_override_and_env(tmp_path: Path, monkeypatch) -> None:
+    # 1. Missing batteries array defaults to BATTERY_STOCK_ID from environment (e.g. 3)
+    monkeypatch.setenv("BATTERY_STOCK_ID", "3")
+    cfg_new = tmp_path / "agent_new.json"
+    cfg_new.write_text(
+        json.dumps(
+            {
+                "cloud_url": "https://dev.h2splug.com",
+                "db_url": "postgresql://h2s_agent:pass@127.0.0.1:5432/h2s_agent",
+            }
+        ),
+        encoding="utf-8",
+    )
+    updated_new = sync_agent_config.update_agent_json(cfg_new)
+    assert updated_new["batteries"] == [
+        {
+            "stock_id": 3,
+            "status_topic": "h2s/site4/battery/status",
+            "command_prefix": "h2s/site4/commands",
+        }
+    ]
+
+    # 2. Explicit stock_id override updates existing single-battery entry to 3
+    cfg_existing = tmp_path / "agent_existing.json"
+    cfg_existing.write_text(
+        json.dumps(
+            {
+                "cloud_url": "https://dev.h2splug.com",
+                "db_url": "postgresql://h2s_agent:pass@127.0.0.1:5432/h2s_agent",
+                "batteries": [
+                    {
+                        "stock_id": 1,
+                        "status_topic": "h2s/site4/battery/status",
+                        "command_prefix": "h2s/site4/commands",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    updated_existing = sync_agent_config.update_agent_json(cfg_existing, stock_id=3)
+    assert updated_existing["batteries"][0]["stock_id"] == 3
+
+
+def test_mqtt_publisher_routes_soc_override_when_battery_source_is_auto_or_socketry(monkeypatch) -> None:
+    import types
+    import src.mqtt_publisher as pub_mod
+
+    monkeypatch.setattr(pub_mod, "BATTERY_SOURCE", "socketry")
+    monkeypatch.setattr(pub_mod, "BATTERY_SOC_OVERRIDE_ENABLED", True, raising=False)
+    monkeypatch.setattr(pub_mod, "MQTT_TOPIC_BATTERY_SOC_OVERRIDE", "h2s/site4/battery/soc_override")
+
+    subscribed: list[tuple[str, int]] = []
+
+    class FakeClient:
+        def subscribe(self, topic: str, qos: int = 1) -> None:
+            subscribed.append((topic, qos))
+
+    pub_mod._on_connect(FakeClient(), None, None, 0)
+    assert ("h2s/site4/battery/soc_override", 1) in subscribed
+
+    received: list[dict] = []
+    pub_mod.set_soc_override_callback(lambda data: received.append(data))
+    msg = types.SimpleNamespace(
+        topic="h2s/site4/battery/soc_override",
+        payload=json.dumps({"soc_pct": 80.0, "hold_s": 60.0}).encode("utf-8"),
+    )
+    pub_mod._on_message(FakeClient(), None, msg)
+    assert received == [{"soc_pct": 80.0, "hold_s": 60.0}]
+
+
+

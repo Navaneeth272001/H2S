@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -70,9 +71,48 @@ def _discover_cloud_roles(db_url: str) -> dict[int, str]:
         return {}
 
 
-def update_agent_json(config_path: Path) -> dict:
+def _discover_cloud_stock_ids(db_url: str) -> list[int]:
+    """Read synced battery stock_ids from local_battery_profiles when available."""
+    if not db_url:
+        return []
+    try:
+        import psycopg
+        with psycopg.connect(db_url, connect_timeout=3) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT stock_id FROM local_battery_profiles WHERE stock_id IS NOT NULL ORDER BY stock_id")
+                return [int(row[0]) for row in cur.fetchall() if row and row[0] is not None]
+    except Exception:
+        return []
+
+
+def _resolve_default_stock_id(explicit_stock_id: int | None, db_url: str) -> int:
+    if explicit_stock_id is not None:
+        return int(explicit_stock_id)
+    env_val = os.getenv("BATTERY_STOCK_ID", "").strip()
+    if env_val.isdigit():
+        return int(env_val)
+    collector_env = Path(os.getenv("H2S_COLLECTOR_ENV", "/etc/h2s-edge/collector.env"))
+    try:
+        if collector_env.is_file() and os.access(collector_env, os.R_OK):
+            for line in collector_env.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if stripped.startswith("BATTERY_STOCK_ID="):
+                    val = stripped.split("=", 1)[1].strip().strip("'\"")
+                    if val.isdigit():
+                        return int(val)
+    except Exception:
+        pass
+    cloud_stocks = _discover_cloud_stock_ids(db_url)
+    if cloud_stocks:
+        return cloud_stocks[0]
+    return 1
+
+
+def update_agent_json(config_path: Path, *, stock_id: int | None = None) -> dict:
     raw = json.loads(config_path.read_text(encoding="utf-8"))
-    cloud_roles = _discover_cloud_roles(raw.get("db_url", ""))
+    db_url = raw.get("db_url", "")
+    cloud_roles = _discover_cloud_roles(db_url)
+    default_stock_id = _resolve_default_stock_id(stock_id, db_url)
 
     existing_devices = list(raw.get("devices") or [])
     by_id: dict[int, dict] = {}
@@ -120,19 +160,20 @@ def update_agent_json(config_path: Path) -> dict:
     if not raw.get("batteries"):
         raw["batteries"] = [
             {
-                "stock_id": 1,
+                "stock_id": default_stock_id,
                 "status_topic": DEFAULT_BATTERY_STATUS_TOPIC,
                 "command_prefix": DEFAULT_BATTERY_COMMAND_PREFIX,
             }
         ]
     else:
         repaired_batteries = []
-        for entry in raw["batteries"]:
-            if not isinstance(entry, dict):
-                continue
+        raw_batteries = [e for e in raw["batteries"] if isinstance(e, dict)]
+        for entry in raw_batteries:
             item = dict(entry)
-            if item.get("stock_id") is None:
-                item["stock_id"] = 1
+            if stock_id is not None and len(raw_batteries) == 1:
+                item["stock_id"] = int(stock_id)
+            elif item.get("stock_id") is None:
+                item["stock_id"] = default_stock_id
             if not str(item.get("status_topic") or "").strip():
                 item["status_topic"] = DEFAULT_BATTERY_STATUS_TOPIC
             if not str(item.get("command_prefix") or "").strip():
@@ -140,7 +181,7 @@ def update_agent_json(config_path: Path) -> dict:
             repaired_batteries.append(item)
         raw["batteries"] = repaired_batteries or [
             {
-                "stock_id": 1,
+                "stock_id": default_stock_id,
                 "status_topic": DEFAULT_BATTERY_STATUS_TOPIC,
                 "command_prefix": DEFAULT_BATTERY_COMMAND_PREFIX,
             }
@@ -170,12 +211,18 @@ def main() -> int:
         default="/etc/h2s-agent/agent.json",
         help="Path to agent.json (default: /etc/h2s-agent/agent.json)",
     )
+    parser.add_argument(
+        "--stock-id",
+        type=int,
+        default=None,
+        help="Optional battery stock_id to enforce (otherwise preserves existing or reads BATTERY_STOCK_ID)",
+    )
     args = parser.parse_args()
     path = Path(args.config)
     if not path.exists():
         print(f"Config file not found: {path}", file=sys.stderr)
         return 1
-    updated = update_agent_json(path)
+    updated = update_agent_json(path, stock_id=args.stock_id)
     prod = [d["device_id"] for d in updated.get("devices", []) if d.get("role") == "PRODUCTION"]
     cons = [d["device_id"] for d in updated.get("devices", []) if d.get("role") == "CONSUMPTION"]
     batteries_summary = [

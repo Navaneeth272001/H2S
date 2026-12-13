@@ -13,7 +13,7 @@ from src.config import (
     SHELLY_DEVICES, POLL_INTERVAL, MINUTES_PER_HOUR, TIMEZONE, MAX_ERRORS, HEARTBEAT_INTERVAL,
     BATTERY_ENABLED, BATTERY_STOCK_ID, BATTERY_NAME, SHELLY_PRIORITY_IDS,
     BATTERY_SOURCE, BATTERY_SIMULATED_CHARGE_W, BATTERY_FORCE_INITIAL_SOC,
-    PRODUCTION_SOURCES, PRODUCTION_ENABLED
+    BATTERY_SOC_OVERRIDE_ENABLED, PRODUCTION_SOURCES, PRODUCTION_ENABLED
 )
 from src.database import (
     init_db, AsyncSessionLocal, EnergyMinute, EnergyHourly,
@@ -293,29 +293,59 @@ async def _execute_and_report_decision(
         logger.error(f"Error executing battery decision {action}: {e}")
 
 
+async def _refresh_battery_after_override_clear() -> None:
+    """Immediately republish normal battery telemetry when an active SoC override is cleared."""
+    try:
+        battery_mgr = get_battery_manager()
+        now_utc = datetime.now(timezone.utc)
+        reading = await battery_mgr.update_async(dt_seconds=0.0, timestamp=now_utc)
+        if reading is not None:
+            publish_battery_status_h2s(
+                stock_id=reading.stock_id,
+                soc_pct=reading.soc_pct,
+                power_charge_w=reading.power_charge_w,
+                power_discharge_w=reading.power_discharge_w,
+                voltage_v=reading.voltage_v,
+                current_a=reading.current_a,
+                temperature_c=reading.temperature_c,
+                timestamp=now_utc,
+                action=reading.action,
+                is_simulated=reading.is_simulated,
+                control_signal_active=reading.control_signal_active,
+                last_command_id=reading.last_command_id,
+                last_decision_id=reading.last_decision_id,
+                command_source=reading.command_source,
+            )
+    except Exception as exc:
+        logger.warning("Could not refresh battery telemetry immediately after override clear: %s", exc)
+
+
 def _handle_soc_override(data: dict):
     """Callback for live simulated SoC injection on MQTT_TOPIC_BATTERY_SOC_OVERRIDE."""
-    if BATTERY_SOURCE != "simulation":
-        logger.warning("Ignoring SoC override because BATTERY_SOURCE=%s (not simulation)", BATTERY_SOURCE)
+    if not BATTERY_SOC_OVERRIDE_ENABLED:
+        logger.warning("Ignoring SoC override because BATTERY_SOC_OVERRIDE_ENABLED is false")
         return
     battery_mgr = get_battery_manager()
     if data.get("clear"):
         battery_mgr.clear_soc_override()
+        if _main_loop is not None:
+            asyncio.run_coroutine_threadsafe(_refresh_battery_after_override_clear(), _main_loop)
         return
     soc_raw = data.get("soc_pct") if data.get("soc_pct") is not None else data.get("soc")
     if soc_raw is None:
         logger.warning("Ignoring SoC override payload without soc_pct: %s", data)
         return
     hold_s = data.get("hold_s", 120.0)
+    now_utc = datetime.now(timezone.utc)
     battery_mgr.set_soc_override(
         float(soc_raw),
         hold_s=float(hold_s) if hold_s is not None else 120.0,
         action=data.get("action"),
         power_charge_w=float(data["power_charge_w"]) if data.get("power_charge_w") is not None else None,
         power_discharge_w=float(data["power_discharge_w"]) if data.get("power_discharge_w") is not None else None,
+        now=now_utc,
     )
-    now_utc = datetime.now(timezone.utc)
-    reading = battery_mgr.update(dt_seconds=0.0, timestamp=now_utc)
+    reading = battery_mgr.build_override_reading(timestamp=now_utc)
     publish_battery_status_h2s(
         stock_id=reading.stock_id,
         soc_pct=reading.soc_pct,

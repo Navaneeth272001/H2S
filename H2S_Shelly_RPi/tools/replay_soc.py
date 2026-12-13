@@ -34,17 +34,37 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-# Load H2S_Shelly_RPi/.env defaults when available
+# Load collector env defaults (/etc/h2s-edge/collector.env or H2S_Shelly_RPi/.env) when available
 _RPI_DIR = Path(__file__).resolve().parents[1]
 if str(_RPI_DIR) not in sys.path:
     sys.path.insert(0, str(_RPI_DIR))
 
-try:
-    from dotenv import load_dotenv
 
-    load_dotenv(_RPI_DIR / ".env")
-except Exception:
-    pass
+def load_collector_env(env_file: str | Path | None = None) -> None:
+    """Load non-overriding defaults from collector.env or local .env when readable."""
+    try:
+        from dotenv import load_dotenv
+    except Exception:
+        return
+
+    candidates: list[Path] = []
+    if env_file:
+        candidates.append(Path(env_file))
+    env_hint = os.getenv("H2S_COLLECTOR_ENV", "").strip()
+    if env_hint:
+        candidates.append(Path(env_hint))
+    candidates.append(Path("/etc/h2s-edge/collector.env"))
+    candidates.append(_RPI_DIR / ".env")
+
+    for candidate in candidates:
+        try:
+            if candidate.is_file() and os.access(candidate, os.R_OK):
+                load_dotenv(candidate, override=False)
+        except Exception:
+            continue
+
+
+load_collector_env()
 
 
 def build_battery_payload(
@@ -260,6 +280,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--action", choices=("CHARGE", "DISCHARGE", "STANDBY"), default=None, help="Explicit battery action")
     parser.add_argument("--interval", type=float, default=2.0, help="Seconds between scenario steps (default: 2.0)")
 
+    parser.add_argument("--env-file", default=None, help="Optional collector.env / .env file to load defaults from")
     parser.add_argument("--stock-id", type=int, default=int(os.getenv("BATTERY_STOCK_ID", "1")))
     parser.add_argument("--topic", default=None, help="Override target MQTT topic")
     parser.add_argument("--host", default=os.getenv("MQTT_BROKER_HOST", "127.0.0.1"))
@@ -271,6 +292,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--env-file", default=None)
+    pre_args, _ = pre.parse_known_args(argv)
+    load_collector_env(pre_args.env_file)
+
     parser = build_parser()
     args = parser.parse_args(argv)
     steps = steps_from_args(args)

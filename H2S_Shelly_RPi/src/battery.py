@@ -231,6 +231,48 @@ class BatteryManager:
         logger.info("Simulated battery SoC overridden to %.2f%% (hold_s=%s)", clamped, hold_s)
         return clamped
 
+    def build_override_reading(self, timestamp: Optional[datetime] = None) -> BatteryReading:
+        """Build an immediate simulated BatteryReading reflecting the current SoC override state."""
+        ts = timestamp or datetime.now(timezone.utc)
+        soc = self._soc_override_pct if self._soc_override_pct is not None else self.soc_pct
+        p_charge = max(0.0, float(self._soc_override_charge_w or 0.0))
+        p_discharge = max(0.0, float(self._soc_override_discharge_w or 0.0))
+        soc_ratio = max(0.0, min(1.0, soc / 100.0))
+        ocv = (self.voltage_nominal - 3.0) + (soc_ratio * 5.6)
+        droop = (p_discharge / max(1.0, self.max_power_w)) * 0.8
+        boost = (p_charge / max(1.0, self.max_power_w)) * 0.8
+        voltage = ocv - droop + boost
+        active_power = max(p_charge, p_discharge)
+        current = active_power / max(1.0, voltage)
+        temperature = 21.5 + (active_power / max(1.0, self.max_power_w)) * 7.5
+        return BatteryReading(
+            timestamp=ts,
+            stock_id=self.stock_id,
+            name=self.name,
+            soc_pct=soc,
+            power_charge_w=p_charge,
+            power_discharge_w=p_discharge,
+            voltage_v=voltage,
+            current_a=current,
+            temperature_c=temperature,
+            is_simulated=True,
+            action=self.current_action,
+            control_signal_active=self._explicit_action is not None,
+            last_command_id=self.last_command_id,
+            last_decision_id=self.last_decision_id,
+            command_source=self.command_source,
+        )
+
+    def _active_override_reading(self, ts: datetime) -> Optional[BatteryReading]:
+        """Return held simulated override reading while hold window is active, else expire it."""
+        if self._soc_override_pct is not None and self._soc_override_until is not None:
+            now_cmp = ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+            if now_cmp <= self._soc_override_until:
+                self.soc_pct = self._soc_override_pct
+                return self.build_override_reading(timestamp=ts)
+            self.clear_soc_override()
+        return None
+
     def clear_soc_override(self) -> None:
         """Release any active simulated SoC hold and resume normal physics."""
         self._soc_override_pct = None
@@ -254,46 +296,18 @@ class BatteryManager:
         Run the simulation model. The async collector uses update_async when
         the socketry physical source is enabled.
         """
-        if self._physical_driver is not None and BATTERY_SOURCE == "socketry":
-            raise RuntimeError("BATTERY_SOURCE=socketry requires awaiting update_async(); refusing simulated data")
         if action:
             self.set_action(action)
 
         ts = timestamp or datetime.now(timezone.utc)
 
         # Active scenario-replay override hold: keep the injected SoC steady until expiry
-        if self._soc_override_pct is not None and self._soc_override_until is not None:
-            now_cmp = ts if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
-            if now_cmp <= self._soc_override_until:
-                self.soc_pct = self._soc_override_pct
-                p_charge = max(0.0, float(self._soc_override_charge_w or 0.0))
-                p_discharge = max(0.0, float(self._soc_override_discharge_w or 0.0))
-                soc_ratio = max(0.0, min(1.0, self.soc_pct / 100.0))
-                ocv = (self.voltage_nominal - 3.0) + (soc_ratio * 5.6)
-                droop = (p_discharge / max(1.0, self.max_power_w)) * 0.8
-                boost = (p_charge / max(1.0, self.max_power_w)) * 0.8
-                voltage = ocv - droop + boost
-                active_power = max(p_charge, p_discharge)
-                current = active_power / max(1.0, voltage)
-                temperature = 21.5 + (active_power / max(1.0, self.max_power_w)) * 7.5
-                return BatteryReading(
-                    timestamp=ts,
-                    stock_id=self.stock_id,
-                    name=self.name,
-                    soc_pct=self.soc_pct,
-                    power_charge_w=p_charge,
-                    power_discharge_w=p_discharge,
-                    voltage_v=voltage,
-                    current_a=current,
-                    temperature_c=temperature,
-                    is_simulated=True,
-                    action=self.current_action,
-                    control_signal_active=self._explicit_action is not None,
-                    last_command_id=self.last_command_id,
-                    last_decision_id=self.last_decision_id,
-                    command_source=self.command_source,
-                )
-            self.clear_soc_override()
+        held = self._active_override_reading(ts)
+        if held is not None:
+            return held
+
+        if self._physical_driver is not None and BATTERY_SOURCE == "socketry":
+            raise RuntimeError("BATTERY_SOURCE=socketry requires awaiting update_async(); refusing simulated data")
 
         # Phase 1 digital twin: simulated generation and measured Shelly load
         # form an estimated site balance.
@@ -413,6 +427,10 @@ class BatteryManager:
         if action:
             self.set_action(action)
         ts = timestamp or datetime.now(timezone.utc)
+
+        held = self._active_override_reading(ts)
+        if held is not None:
+            return held
 
         if self._physical_driver is None:
             return self.update(

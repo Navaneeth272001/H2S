@@ -1,0 +1,22 @@
+# Exclude secrets, local virtualenvs, caches, and CSV datasets from container image
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.db
+*.sqlite
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.DS_Store
+bin/
+lib/
+lib64/
+include/
+pyvenv.cfg
+*.csv
+data/
+data13/
+date-*/

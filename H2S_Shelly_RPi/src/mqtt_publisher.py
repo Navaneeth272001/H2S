@@ -27,7 +27,7 @@ from .config import (
     MQTT_TOPIC_ETAT, MQTT_TOPIC_ORDRES,
     MQTT_TOPIC_BATTERY_STATUS, MQTT_TOPIC_BATTERY_COMMANDS,
     MQTT_TOPIC_BATTERY_COMMAND_ACK, MQTT_TOPIC_AGENT_PUBKEY,
-    MQTT_TOPIC_BATTERY_SOC_OVERRIDE, BATTERY_SOURCE,
+    MQTT_TOPIC_BATTERY_SOC_OVERRIDE, BATTERY_SOC_OVERRIDE_ENABLED, BATTERY_SOURCE,
     MQTT_TOPIC_WEATHER_STATUS, PUBLISH_LEGACY_AGENT_TOPICS
 )
 
@@ -55,7 +55,7 @@ def _on_connect(client, userdata, flags, rc, properties=None):
         if MQTT_TOPIC_AGENT_PUBKEY:
             client.subscribe(MQTT_TOPIC_AGENT_PUBKEY, qos=QOS)
             logger.info(f"Subscribed to agent public key topic {MQTT_TOPIC_AGENT_PUBKEY}")
-        if BATTERY_SOURCE == "simulation" and MQTT_TOPIC_BATTERY_SOC_OVERRIDE:
+        if BATTERY_SOC_OVERRIDE_ENABLED and MQTT_TOPIC_BATTERY_SOC_OVERRIDE:
             client.subscribe(MQTT_TOPIC_BATTERY_SOC_OVERRIDE, qos=QOS)
             logger.info(f"Subscribed to simulated SoC override topic {MQTT_TOPIC_BATTERY_SOC_OVERRIDE}")
     else:
@@ -79,7 +79,7 @@ def _on_message(client, userdata, msg):
         except Exception as e:
             logger.error(f"Error parsing agent public key on {msg.topic}: {e}")
         return
-    if BATTERY_SOURCE == "simulation" and MQTT_TOPIC_BATTERY_SOC_OVERRIDE and msg.topic == MQTT_TOPIC_BATTERY_SOC_OVERRIDE:
+    if BATTERY_SOC_OVERRIDE_ENABLED and MQTT_TOPIC_BATTERY_SOC_OVERRIDE and msg.topic == MQTT_TOPIC_BATTERY_SOC_OVERRIDE:
         if _soc_override_callback is not None:
             try:
                 data = json.loads(msg.payload) if msg.payload else {}

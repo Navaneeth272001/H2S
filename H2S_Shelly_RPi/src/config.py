@@ -2,7 +2,10 @@ import os
 import json
 from dotenv import load_dotenv
 
-load_dotenv()
+_collector_env = os.getenv("H2S_COLLECTOR_ENV", "/etc/h2s-edge/collector.env")
+if os.path.isfile(_collector_env) and os.access(_collector_env, os.R_OK):
+    load_dotenv(_collector_env, override=False)
+load_dotenv(override=False)
 
 # Database Config
 POSTGRES_USER = os.getenv("POSTGRES_USER", "h2s_user")
@@ -69,8 +72,9 @@ JACKERY_DEVICE_SN = os.getenv("JACKERY_DEVICE_SN", "")
 
 # Local Mosquitto topic for battery status (consumed by h2s_agent)
 MQTT_TOPIC_BATTERY_STATUS = os.getenv("MQTT_TOPIC_BATTERY_STATUS", "h2s/site4/battery/status")
-# Local Mosquitto topic for live simulated SoC injection/replay without pausing the collector (simulation mode only)
+# Local Mosquitto topic for live simulated SoC injection/replay without pausing the collector
 MQTT_TOPIC_BATTERY_SOC_OVERRIDE = os.getenv("MQTT_TOPIC_BATTERY_SOC_OVERRIDE", "h2s/site4/battery/soc_override")
+BATTERY_SOC_OVERRIDE_ENABLED = os.getenv("BATTERY_SOC_OVERRIDE_ENABLED", "true").lower() in ("true", "1", "yes")
 # Local Mosquitto topic prefix where h2s_agent publishes battery commands (/charge, /discharge, /standby)
 MQTT_TOPIC_BATTERY_COMMANDS = os.getenv("MQTT_TOPIC_BATTERY_COMMANDS", "h2s/site4/commands")
 # Local Mosquitto topic where collector publishes verified command execution ACKs back to h2s_agent
