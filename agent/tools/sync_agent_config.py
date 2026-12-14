@@ -5,9 +5,9 @@ Preserves all existing identity/security/broker settings (cloud_url, db_url,
 data_dir, key_store, tpm_tcti, require_tpm, package_public_key, mqtt,
 cloud_mqtt, local_api_port) and ensures:
 - Consumption devices (8..15) are present
-- Production devices (20=SOLAR, 21=WIND, plus any PRODUCTION device_ids known
-  from the cloud's policy.site in local PostgreSQL) are present on
-  h2s/devices/<id>/status
+- Production devices (29=SOLAR, 30=WIND, plus any PRODUCTION device_ids known
+  from the cloud's policy.site in local PostgreSQL; stale 20/21 entries are
+  removed unless present in cloud policy) are present on h2s/devices/<id>/status
 - Theoretical renewable sources (solar + wind) are present in "sources"
 - Battery (stock_id=1 on h2s/site4/battery/status) is present
 - weather_topic is set to h2s/site4/weather/status
@@ -16,6 +16,7 @@ cloud_mqtt, local_api_port) and ensures:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -52,22 +53,22 @@ def _discover_cloud_roles(db_url: str) -> dict[int, str]:
         return {}
     try:
         import psycopg
-        with psycopg.connect(db_url, connect_timeout=3) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT value FROM agent_kv WHERE key = 'policy.site'")
-                row = cur.fetchone()
-                if not row or not row[0]:
-                    return {}
-                policy = json.loads(row[0]) if isinstance(row[0], str) else row[0]
-                roles = (policy or {}).get("roles") or {}
-                out: dict[int, str] = {}
-                for k, role in roles.items():
-                    if isinstance(k, str) and k.startswith("device:"):
-                        dev_str = k.split(":", 1)[1]
-                        if dev_str.isdigit() and role in ("CONSUMPTION", "PRODUCTION"):
-                            out[int(dev_str)] = role
-                return out
-    except Exception:
+
+        with psycopg.connect(db_url, connect_timeout=3) as conn, conn.cursor() as cur:
+            cur.execute("SELECT value FROM agent_kv WHERE key = 'policy.site'")
+            row = cur.fetchone()
+            if not row or not row[0]:
+                return {}
+            policy = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+            roles = (policy or {}).get("roles") or {}
+            out: dict[int, str] = {}
+            for k, role in roles.items():
+                if isinstance(k, str) and k.startswith("device:"):
+                    dev_str = k.split(":", 1)[1]
+                    if dev_str.isdigit() and role in ("CONSUMPTION", "PRODUCTION"):
+                        out[int(dev_str)] = role
+            return out
+    except Exception:  # noqa: BLE001 - best-effort DB lookup; any failure means no policy
         return {}
 
 
@@ -77,11 +78,11 @@ def _discover_cloud_stock_ids(db_url: str) -> list[int]:
         return []
     try:
         import psycopg
-        with psycopg.connect(db_url, connect_timeout=3) as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT stock_id FROM local_battery_profiles WHERE stock_id IS NOT NULL ORDER BY stock_id")
-                return [int(row[0]) for row in cur.fetchall() if row and row[0] is not None]
-    except Exception:
+
+        with psycopg.connect(db_url, connect_timeout=3) as conn, conn.cursor() as cur:
+            cur.execute("SELECT stock_id FROM local_battery_profiles WHERE stock_id IS NOT NULL ORDER BY stock_id")
+            return [int(row[0]) for row in cur.fetchall() if row and row[0] is not None]
+    except Exception:  # noqa: BLE001 - best-effort DB lookup
         return []
 
 
@@ -92,7 +93,7 @@ def _resolve_default_stock_id(explicit_stock_id: int | None, db_url: str) -> int
     if env_val.isdigit():
         return int(env_val)
     collector_env = Path(os.getenv("H2S_COLLECTOR_ENV", "/etc/h2s-edge/collector.env"))
-    try:
+    with contextlib.suppress(OSError, UnicodeDecodeError):
         if collector_env.is_file() and os.access(collector_env, os.R_OK):
             for line in collector_env.read_text(encoding="utf-8").splitlines():
                 stripped = line.strip()
@@ -100,8 +101,6 @@ def _resolve_default_stock_id(explicit_stock_id: int | None, db_url: str) -> int
                     val = stripped.split("=", 1)[1].strip().strip("'\"")
                     if val.isdigit():
                         return int(val)
-    except Exception:
-        pass
     cloud_stocks = _discover_cloud_stock_ids(db_url)
     if cloud_stocks:
         return cloud_stocks[0]
@@ -139,9 +138,7 @@ def update_agent_json(config_path: Path, *, stock_id: int | None = None) -> dict
         if stale_id not in cloud_roles:
             by_id.pop(stale_id, None)
 
-    prod_ids = set(DEFAULT_PRODUCTION_IDS) | {
-        dev_id for dev_id, role in cloud_roles.items() if role == "PRODUCTION"
-    }
+    prod_ids = set(DEFAULT_PRODUCTION_IDS) | {dev_id for dev_id, role in cloud_roles.items() if role == "PRODUCTION"}
     for dev_id in sorted(prod_ids):
         if dev_id not in by_id:
             by_id[dev_id] = {

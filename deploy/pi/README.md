@@ -47,10 +47,10 @@ est la première étape, pas une formalité.
    - `/etc/h2s-edge/registry-auth` — robot Harbor lecture seule, chmod 600 :
      `H2S_REGISTRY_USER=...` / `H2S_REGISTRY_PASSWORD=...`
    - `/etc/h2s-edge/collector.env` — conf du site, reprise du `.env` du
-     collecteur manuel (voir migration), complétée de `SHELLY_DEVICES_JSON`
-     généré depuis l'inventaire (référence banc : `H2S_Shelly_RPi/config/bench_devices.example.json`)
-     et de `SHELLY_EXECUTION_MODE=hardware` + `SHELLY_PHYSICAL_COMMANDS_ENABLED=true`
-     le jour où la bascule réelle des relais est validée
+     collecteur manuel (voir migration), complétée de :
+     - `BATTERY_SOC_OVERRIDE_ENABLED=false` **obligatoire hors banc d'essai (pilote / terrain)** : le flag `is_simulated` n'étant pas transmis dans le contrat strict à six clés envoyé au cloud, un SoC rejoué serait indiscernable d'une mesure réelle en base centrale
+     - `SHELLY_DEVICES_JSON` généré depuis l'inventaire (référence banc : `H2S_Shelly_RPi/config/bench_devices.example.json`)
+     - `SHELLY_EXECUTION_MODE=hardware` + `SHELLY_PHYSICAL_COMMANDS_ENABLED=true` le jour où la bascule réelle des relais est validée
 
 4. Activer :
 
